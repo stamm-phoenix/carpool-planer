@@ -42,14 +42,14 @@ import BaseLayout from "../layouts/BaseLayout.astro";
           <p>Das eigene Kind bleibt immer im Auto des Elternteils.</p>
         </div>
         <div>
-          <button id="copy" class="link-btn">CSV kopieren</button>
-          <button id="download" class="link-btn">CSV laden</button>
+          <button id="copy" class="link-btn" disabled>CSV kopieren</button>
+          <button id="download" class="link-btn" disabled>CSV laden</button>
         </div>
       </div>
 
       <ol id="cars" class="cars"></ol>
 
-      <section id="unassigned-wrap" class="unassigned">
+      <section id="unassigned-wrap" class="unassigned hidden">
         <div class="section-head">
           <div>
             <h2>Noch ohne Platz</h2>
@@ -87,7 +87,7 @@ import BaseLayout from "../layouts/BaseLayout.astro";
         <label><span>Event</span><select id="event"></select></label>
         <label><span>Hinfahrt-Feld</span><select id="hin-col"></select></label>
         <label><span>Rückfahrt-Feld</span><select id="rueck-col"></select></label>
-        <button id="sync" class="primary">Synchronisieren</button>
+        <button id="sync" class="primary" disabled>Synchronisieren</button>
       </div>
       <div id="disabled-cars" class="disabled-cars hidden"></div>
     </details>
@@ -141,6 +141,7 @@ import BaseLayout from "../layouts/BaseLayout.astro";
     };
 
     let loadVersion = 0;
+    let loadedContext = "";
     const $ = (id) => document.getElementById(id);
     const e = {
       error: $("error"),
@@ -347,12 +348,25 @@ import BaseLayout from "../layouts/BaseLayout.astro";
     }
 
     function renderPlan() {
-      plans();
-      const plan = s.plans[s.direction];
       document.querySelectorAll("[data-direction]").forEach((button) => {
         button.classList.toggle("active", button.dataset.direction === s.direction);
       });
 
+      const hasPlan = loadedContext === storeKey();
+      e.copy.disabled = !hasPlan;
+      e.download.disabled = !hasPlan;
+      e.unassignedWrap.classList.toggle("hidden", !hasPlan);
+      if (!hasPlan) {
+        e.summary.replaceChildren();
+        e.cars.replaceChildren();
+        e.unassigned.replaceChildren();
+        e.disabledCars.replaceChildren();
+        e.disabledCars.classList.add("hidden");
+        return;
+      }
+
+      plans();
+      const plan = s.plans[s.direction];
       const used = plan.cars.reduce((count, car) => count + car.passengers.length, 0);
       const free = Math.max(0, plan.seatsAvailable - used);
       e.summary.innerHTML = `
@@ -479,6 +493,16 @@ import BaseLayout from "../layouts/BaseLayout.astro";
 
     async function load() {
       const version = ++loadVersion;
+      const context = storeKey();
+      if (loadedContext !== context) {
+        loadedContext = "";
+        s.people = [];
+        s.plans = {};
+        if (e.move.open) e.move.close();
+        renderHeader();
+        renderPeople();
+        renderPlan();
+      }
       e.liveDot.className = "";
       e.liveText.textContent = "Campflow wird aktualisiert";
 
@@ -496,6 +520,8 @@ import BaseLayout from "../layouts/BaseLayout.astro";
         if (version !== loadVersion) return false;
         s.columns = columnsResponse.columns || [];
         s.people = normalize(peopleResponse.participants);
+        loadedContext = context;
+        if (e.move.open) e.move.close();
         renderHeader();
         renderSettings();
         renderPeople();
@@ -537,6 +563,8 @@ import BaseLayout from "../layouts/BaseLayout.astro";
     e.event.onchange = async () => {
       const previousStoreKey = storeKey();
       s.event = e.event.value;
+      s.columns = [];
+      renderSettings();
       s.name = s.events.find((event) => event.id === s.event)?.name || "";
       setParam("event", s.event);
       clearPlannerState(previousStoreKey, storeKey());
@@ -575,6 +603,8 @@ import BaseLayout from "../layouts/BaseLayout.astro";
         s.name = found.name;
         s.mapping.hinfahrtColumn = param("hinCol", DEF.hinfahrtColumn);
         s.mapping.rueckfahrtColumn = param("rueckCol", DEF.rueckfahrtColumn);
+        renderSettings();
+        e.sync.disabled = false;
         await load();
       } catch (error) {
         e.error.textContent = error instanceof Error ? error.message : "Unbekannter Fehler";
