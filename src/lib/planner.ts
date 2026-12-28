@@ -318,7 +318,8 @@ function rebalanceCars(
 /** Applies persisted manual passenger moves and then rebalances invalid or duplicate assignments. */
 export function applyManualMoves(plan: PlanResult, moves: ManualMove[]): PlanResult {
   const cars = plan.cars.map((car) => ({ ...car, passengers: [...car.passengers] }));
-  let unassignedPassengers = [...plan.unassignedPassengers];
+  const unassignedPassengers = [...plan.unassignedPassengers];
+  const manuallyUnassigned: Participant[] = [];
 
   for (const move of moves) {
     let passenger: Participant | undefined;
@@ -339,7 +340,7 @@ export function applyManualMoves(plan: PlanResult, moves: ManualMove[]): PlanRes
     if (!passenger) continue;
 
     if (move.toCarIndex === -1) {
-      unassignedPassengers.push(passenger);
+      manuallyUnassigned.push(passenger);
     } else if (move.toCarIndex >= 0 && move.toCarIndex < cars.length) {
       cars[move.toCarIndex].passengers.push(passenger);
     } else {
@@ -351,7 +352,7 @@ export function applyManualMoves(plan: PlanResult, moves: ManualMove[]): PlanRes
   return {
     ...plan,
     cars: balanced.cars,
-    unassignedPassengers: balanced.unassignedPassengers,
+    unassignedPassengers: [...balanced.unassignedPassengers, ...manuallyUnassigned],
     seatsAvailable: balanced.cars.reduce((sum, car) => sum + car.childCapacity, 0),
   };
 }
