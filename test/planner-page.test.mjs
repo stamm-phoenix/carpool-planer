@@ -24,7 +24,7 @@ const people = [
 
 function browser(query, entries = {}, initialPeople = people, historyState = null) {
   const elements = new Map();
-  const storage = new Map(Object.entries(entries).map(([key, value]) => [key, JSON.stringify(value)]));
+  const storage = entries instanceof Map ? entries : new Map(Object.entries(entries).map(([key, value]) => [key, JSON.stringify(value)]));
   const location = new URL(`https://test.invalid/?${query}`);
   const requests = [];
   let respond = (params) => ({
@@ -39,6 +39,11 @@ function browser(query, entries = {}, initialPeople = people, historyState = nul
         add() { this.hidden = true; },
         remove() { this.hidden = false; },
         toggle(_name, hidden) { this.hidden = hidden; },
+      },
+      get value() { return this.selectedValue ?? ""; },
+      set value(value) {
+        this.selectedValue = ["hin-col", "rueck-col"].includes(id) && this.innerHTML &&
+          !this.innerHTML.includes(`value="${value}"`) ? "" : value;
       },
       showModal() {}, close() {},
       querySelectorAll: () => [], replaceChildren() { this.innerHTML = ""; },
@@ -68,7 +73,10 @@ function browser(query, entries = {}, initialPeople = people, historyState = nul
   return {
     ready, element, location, storage, requests,
     reload(persons = initialPeople) {
-      return this.open(location.search, persons, historyState);
+      return browser(location.search, storage, persons, historyState);
+    },
+    tab(query) {
+      return browser(query, storage, initialPeople);
     },
     open(query, persons = initialPeople, state = null) {
       return browser(query, Object.fromEntries([...storage].map(([key, value]) => [key, JSON.parse(value)])), persons, state);
@@ -151,13 +159,16 @@ test("a late response cannot replace the restored plan or unlock CSV for a faile
   const app = browser("event=a", { [contextKey("b")]: { removeHin: "leader" } });
   await app.ready;
   let finishOld;
+  let markStarted;
+  const started = new Promise((resolve) => { markStarted = resolve; });
   app.setResponse((params, previous) => {
     if (params.get("action") !== "participants") return previous(params);
-    if (params.get("event") === "b") return new Promise((resolve) => { finishOld = resolve; });
+    if (params.get("event") === "b") return new Promise((resolve) => { finishOld = resolve; markStarted(); });
     return null;
   });
   app.element("event").value = "b";
   const old = app.element("event").onchange();
+  await started;
   app.element("event").value = "a";
   await app.element("event").onchange();
   finishOld(people);
@@ -278,4 +289,41 @@ test("an explicitly shared empty plan stays empty in a profile with saved change
   assert.match(outbound, /Dora Test/);
   assert.doesNotMatch(outbound, /Ohne Platz,Cem Test/);
   assert.deepEqual(JSON.parse(shared.storage.get(contextKey("a"))), local);
+});
+
+test("local tabs retain each other's changes after reload and subsequent edits", async () => {
+  let first = browser("event=a");
+  await first.ready;
+  first.exclude("excluded");
+  const second = first.tab("event=a");
+  await second.ready;
+  second.exclude("rider");
+  first = first.reload();
+  await first.ready;
+  assert.doesNotMatch(first.csv().split("\n\n")[0], /Cem Test/);
+  first.exclude("other");
+  assert.deepEqual(new Set(JSON.parse(first.storage.get(contextKey("a"))).removeHin.split(",")),
+    new Set(["excluded", "rider", "other"]));
+  assert.doesNotMatch(first.csv().split("\n\n")[0], /Bea Test|Cem Test|Dora Test/);
+});
+
+test("switching events with different fields blocks export until both fields are selected", async () => {
+  const app = browser("event=a");
+  await app.ready;
+  app.setResponse((params, previous) => params.get("event") === "b" && params.get("action") === "columns"
+    ? [{ id: "b-hin", name: "Plätze hin" }, { id: "b-rueck", name: "Plätze zurück" }]
+    : previous(params));
+  app.element("event").value = "b";
+  await app.element("event").onchange();
+  assert.equal(app.element("download").disabled, true);
+  assert.equal(app.element("hin-col").value, "");
+  assert.equal(app.element("rueck-col").value, "");
+  app.element("hin-col").value = "b-hin";
+  await app.element("hin-col").onchange();
+  assert.equal(app.element("copy").disabled, true);
+  assert.equal(app.requests.filter((p) => p.get("event") === "b" && p.get("action") === "participants").length, 0);
+  app.element("rueck-col").value = "b-rueck";
+  await app.element("rueck-col").onchange();
+  assert.equal(app.element("download").disabled, false);
+  assert.equal(app.requests.filter((p) => p.get("action") === "participants").at(-1).get("rueckCol"), "b-rueck");
 });

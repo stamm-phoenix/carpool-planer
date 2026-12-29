@@ -219,11 +219,18 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       }
     }
 
+    const unsavedPlans = new Map();
+
+    function localPlan() {
+      return unsavedPlans.get(storeKey()) ?? readStorage(storeKey());
+    }
+
     function writeStorage(state) {
       try {
         localStorage.setItem(storeKey(), JSON.stringify(state));
+        unsavedPlans.delete(storeKey());
       } catch {
-        // URL state still works if localStorage is unavailable.
+        unsavedPlans.set(storeKey(), state);
       }
     }
 
@@ -255,17 +262,17 @@ import BaseLayout from "../layouts/BaseLayout.astro";
     function read(parameter) {
       const linkedValue = url().searchParams.get(parameter);
       if (linkedView) return linkedValue ?? "";
-      return linkedValue ?? readStorage(storeKey())[parameter] ?? legacyStorage()[parameter] ?? "";
+      return localPlan()[parameter] ?? legacyStorage()[parameter] ?? "";
     }
 
     function readMoves(direction) {
       const moves = dirKey("moves", direction);
       const order = dirKey("carOrder", direction);
       const params = url().searchParams;
-      if (linkedView || params.has(moves)) {
+      if (linkedView) {
         return { moves: params.get(moves) ?? "", order: params.get(order), linked: true };
       }
-      const saved = readStorage(storeKey());
+      const saved = localPlan();
       if (typeof saved[moves] === "string") return { moves: saved[moves], order: saved[order] };
       return { moves: legacyStorage()[moves] ?? "" };
     }
@@ -273,12 +280,12 @@ import BaseLayout from "../layouts/BaseLayout.astro";
     function pinLegacyOrder(direction, linked) {
       const forced = dirKey("force", direction);
       const removed = dirKey("remove", direction);
-      const local = linked ? {} : { ...legacyStorage(), ...readStorage(storeKey()) };
+      const local = linked ? {} : { ...legacyStorage(), ...localPlan() };
       const stored = (parameter) => linked ? read(parameter) : local[parameter];
       const order = keyList(legacyCarKeys(s.people, direction, new Set(keys(stored(forced))), new Set(keys(stored(removed))))) || ",";
       const orderParam = dirKey("carOrder", direction);
       if (linked) setParam(orderParam, order);
-      else writeStorage({ ...readStorage(storeKey()), [dirKey("moves", direction)]: local[dirKey("moves", direction)], [orderParam]: order });
+      else writeStorage({ ...localPlan(), [dirKey("moves", direction)]: local[dirKey("moves", direction)], [orderParam]: order });
       return order;
     }
 
@@ -290,10 +297,16 @@ import BaseLayout from "../layouts/BaseLayout.astro";
         return;
       }
 
+      writeStorage({ ...localPlan(), ...changes });
+      publishLocalPlan();
+    }
+
+    function publishLocalPlan() {
+      const next = url();
       // Publish the full local plan as a shareable URL. The history entry marks
       // our own reloads, while recipients start a separate shared view.
       for (const parameter of PLANNER_STATE_PARAMS) {
-        const value = changes[parameter] ?? read(parameter);
+        const value = read(parameter);
         if (value) next.searchParams.set(parameter, value);
         else next.searchParams.delete(parameter);
       }
@@ -302,7 +315,6 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       next.searchParams.set("hinCol", s.mapping.hinfahrtColumn);
       next.searchParams.set("rueckCol", s.mapping.rueckfahrtColumn);
       history.replaceState({ carpoolLocalContext: storeKey() }, "", next);
-      writeStorage({ ...readStorage(storeKey()), ...changes });
     }
 
     function write(parameter, value) {
@@ -559,8 +571,9 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       const options = [...new Map(columns.map((column) => [column.id, column])).values()]
         .map((column) => `<option value="${esc(column.id)}">${esc(column.name || column.id)}</option>`)
         .join("");
-      e.hin.innerHTML = options;
-      e.rueck.innerHTML = options;
+      const placeholder = '<option value="" disabled>Fahrtfeld wählen</option>';
+      e.hin.innerHTML = placeholder + options;
+      e.rueck.innerHTML = placeholder + options;
       e.hin.value = s.mapping.hinfahrtColumn;
       e.rueck.value = s.mapping.rueckfahrtColumn;
     }
@@ -666,18 +679,32 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       e.liveText.textContent = "Campflow wird aktualisiert";
 
       try {
-        const [columnsResponse, peopleResponse] = await Promise.all([
-          api({ action: "columns", event: s.event }),
-          api({
-            action: "participants",
-            event: s.event,
-            hinCol: s.mapping.hinfahrtColumn,
-            rueckCol: s.mapping.rueckfahrtColumn,
-          }),
-        ]);
-
+        const columnsResponse = await api({ action: "columns", event: s.event });
         if (version !== loadVersion) return false;
         s.columns = columnsResponse.columns || [];
+        renderSettings();
+
+        const { hinfahrtColumn, rueckfahrtColumn } = s.mapping;
+        const offered = new Set(s.columns.map((column) => column.id));
+        if (![hinfahrtColumn, rueckfahrtColumn].every((id) => id && offered.has(id))) {
+          loadedContext = "";
+          s.people = [];
+          s.plans = {};
+          if (e.move.open) e.move.close();
+          renderPeople();
+          renderPlan();
+          e.error.classList.add("hidden");
+          e.liveText.textContent = "Bitte gültige Felder für Hin- und Rückfahrt wählen";
+          return false;
+        }
+
+        const peopleResponse = await api({
+          action: "participants",
+          event: s.event,
+          hinCol: hinfahrtColumn,
+          rueckCol: rueckfahrtColumn,
+        });
+        if (version !== loadVersion) return false;
         s.people = normalize(peopleResponse.participants);
         loadedContext = context;
         bindLegacyContext();
@@ -686,6 +713,7 @@ import BaseLayout from "../layouts/BaseLayout.astro";
         renderSettings();
         renderPeople();
         renderPlan();
+        if (!linkedView && history.state?.carpoolLocalContext === context) publishLocalPlan();
         e.error.classList.add("hidden");
         e.liveDot.className = "ok";
         e.liveText.textContent = `Campflow aktuell · ${s.people.length} Personen`;
