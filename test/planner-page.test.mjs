@@ -27,6 +27,7 @@ function browser(query, entries = {}, initialPeople = people, historyState = nul
   const storage = entries instanceof Map ? entries : new Map(Object.entries(entries).map(([key, value]) => [key, JSON.stringify(value)]));
   const location = new URL(`https://test.invalid/?${query}`);
   const requests = [];
+  let afterRead;
   let respond = (params) => ({
     events: [{ id: "a", name: "Nord" }, { id: "b", name: "Süd" }],
     columns: [{ id: hin }, { id: rueck }, { id: "alternative" }],
@@ -54,7 +55,11 @@ function browser(query, entries = {}, initialPeople = people, historyState = nul
     planner, URL, URLSearchParams, location,
     history: { get state() { return historyState; }, replaceState: (state, _title, url) => { historyState = state; location.href = url.href; } },
     localStorage: {
-      getItem: (key) => storage.get(key) ?? null,
+      getItem: (key) => {
+        const value = storage.get(key) ?? null;
+        afterRead?.(key);
+        return value;
+      },
       setItem: (key, value) => { if (failWrites) throw new Error("Quota exceeded"); storage.set(key, value); },
       removeItem: (key) => storage.delete(key),
     },
@@ -73,6 +78,7 @@ function browser(query, entries = {}, initialPeople = people, historyState = nul
   return {
     ready, element, location, storage, requests,
     allowWrites() { failWrites = false; },
+    afterStorageRead(callback) { afterRead = callback; },
     reload(persons = initialPeople) {
       return browser(location.search, storage, persons, historyState, failWrites);
     },
@@ -447,4 +453,38 @@ test("a missing event in a shared link cannot validate foreign fields against in
   app.element("rueck-col").value = "col_b_rueck";
   await app.element("rueck-col").onchange();
   assert.equal(app.element("download").disabled, false);
+});
+
+test("a concurrent write between reading and saving cannot become the draft's base", async () => {
+  const key = contextKey("a");
+  let app = browser("event=a", {}, people, null, true);
+  await app.ready;
+  app.afterStorageRead((readKey) => {
+    if (readKey !== key) return;
+    app.afterStorageRead(undefined);
+    app.storage.set(key, JSON.stringify({ removeHin: "rider" }));
+  });
+  app.exclude("excluded");
+  app = app.reload();
+  await app.ready;
+  app.allowWrites();
+  app.exclude("other");
+  assert.equal(JSON.parse(app.storage.get(key)).removeHin, "rider");
+  assert.doesNotMatch(app.csv().split("\n\n")[0], /Dora Test|Bea Test/);
+});
+
+test("an older draft with unknown base can explicitly yield to the saved plan", async () => {
+  const key = contextKey("a");
+  const saved = { removeHin: "rider" };
+  let app = browser("event=a&plan=1&removeHin=excluded", { [key]: saved }, people,
+    { carpoolLocalContext: key, carpoolUnsaved: true });
+  await app.ready;
+  assert.match(app.element("storage-warning").textContent, /Ausgangsstand/);
+  assert.doesNotMatch(app.csv().split("\n\n")[0], /Dora Test/);
+  app.element("discard-draft").onclick();
+  app = app.reload();
+  await app.ready;
+  assert.match(app.csv().split("\n\n")[0], /Dora Test/);
+  assert.doesNotMatch(app.csv().split("\n\n")[0], /Cem Test/);
+  assert.deepEqual(JSON.parse(app.storage.get(key)), saved);
 });

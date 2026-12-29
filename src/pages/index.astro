@@ -35,7 +35,10 @@ import BaseLayout from "../layouts/BaseLayout.astro";
         <button data-direction="Rückfahrt">Rückfahrt</button>
       </div>
       <div id="summary" class="summary"></div>
-      <p id="storage-warning" class="hidden" role="status"></p>
+      <div id="storage-notice" class="hidden">
+        <p id="storage-warning" role="status"></p>
+        <button id="discard-draft" type="button" class="link-btn">Entwurf verwerfen und gespeicherten Plan laden</button>
+      </div>
       <p id="move-warning" class="hidden" role="status">Einige gespeicherte Zuordnungen passen nicht zum aktuellen Plan.</p>
 
       <div class="section-head">
@@ -164,6 +167,8 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       summary: $("summary"),
       moveWarning: $("move-warning"),
       storageWarning: $("storage-warning"),
+      storageNotice: $("storage-notice"),
+      discardDraft: $("discard-draft"),
       cars: $("cars"),
       unassigned: $("unassigned"),
       unassignedCount: $("unassigned-count"),
@@ -226,40 +231,50 @@ import BaseLayout from "../layouts/BaseLayout.astro";
 
     const unsavedPlans = new Map(history.state?.carpoolDrafts ?? []);
 
-    function localPlan() {
-      return unsavedPlans.get(storeKey())?.plan ?? readStorage(storeKey());
+    function planSnapshot() {
+      if (linkedView) return { plan: {} };
+      const context = storeKey();
+      const draft = unsavedPlans.get(context);
+      if (draft) return draft;
+      const plan = readStorage(context);
+      return { plan, base: JSON.stringify(plan) };
     }
 
     function draftConflicts(draft, saved) {
-      return draft && draft.base !== JSON.stringify(saved);
+      return draft.base !== JSON.stringify(saved);
     }
 
-    function writeStorage(state) {
+    function writeStorage(state, snapshot) {
       const context = storeKey();
       const saved = readStorage(context);
-      const draft = unsavedPlans.get(context);
-      if (draftConflicts(draft, saved)) {
-        unsavedPlans.set(context, { ...draft, plan: state });
+      const hadDraft = unsavedPlans.has(context);
+      const pending = { base: snapshot.base, plan: state };
+      if (draftConflicts(snapshot, saved)) {
+        unsavedPlans.set(context, pending);
       } else {
         try {
           localStorage.setItem(context, JSON.stringify(state));
           unsavedPlans.delete(context);
         } catch {
-          unsavedPlans.set(context, { base: JSON.stringify(saved), plan: state });
+          unsavedPlans.set(context, pending);
         }
       }
-      if (draft || unsavedPlans.has(context)) {
+      if (hadDraft || unsavedPlans.has(context)) {
         history.replaceState({ ...history.state, carpoolDrafts: [...unsavedPlans] }, "", url());
       }
     }
 
     function renderStorageWarning() {
       const draft = linkedView ? undefined : unsavedPlans.get(storeKey());
-      e.storageWarning.classList.toggle("hidden", !draft);
+      e.storageNotice.classList.toggle("hidden", !draft);
       if (!draft) return;
-      e.storageWarning.textContent = draftConflicts(draft, readStorage(storeKey()))
-        ? "Der gespeicherte Plan wurde in einem anderen Tab geändert. Deine Änderungen bleiben als Entwurf in diesem Tab."
-        : "Der Plan konnte nicht im Browser gespeichert werden. Deine Änderungen bleiben als Entwurf in diesem Tab.";
+      if (draft.base === null) {
+        e.storageWarning.textContent = "Der Ausgangsstand dieses älteren Entwurfs ist unbekannt. Deine Änderungen bleiben als Entwurf in diesem Tab.";
+      } else if (draftConflicts(draft, readStorage(storeKey()))) {
+        e.storageWarning.textContent = "Der gespeicherte Plan wurde in einem anderen Tab geändert. Deine Änderungen bleiben als Entwurf in diesem Tab.";
+      } else {
+        e.storageWarning.textContent = "Der Plan konnte nicht im Browser gespeichert werden. Deine Änderungen bleiben als Entwurf in diesem Tab.";
+      }
     }
 
     function legacyContext() {
@@ -287,37 +302,37 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       return readStorage(`carpool-moves:${s.event || "default"}`);
     }
 
-    function read(parameter) {
+    function read(parameter, snapshot = planSnapshot()) {
       const linkedValue = url().searchParams.get(parameter);
       if (linkedView) return linkedValue ?? "";
-      return localPlan()[parameter] ?? legacyStorage()[parameter] ?? "";
+      return snapshot.plan[parameter] ?? legacyStorage()[parameter] ?? "";
     }
 
-    function readMoves(direction) {
+    function readMoves(direction, snapshot = planSnapshot()) {
       const moves = dirKey("moves", direction);
       const order = dirKey("carOrder", direction);
       const params = url().searchParams;
       if (linkedView) {
         return { moves: params.get(moves) ?? "", order: params.get(order), linked: true };
       }
-      const saved = localPlan();
+      const saved = snapshot.plan;
       if (typeof saved[moves] === "string") return { moves: saved[moves], order: saved[order] };
       return { moves: legacyStorage()[moves] ?? "" };
     }
 
-    function pinLegacyOrder(direction, linked) {
+    function pinLegacyOrder(direction, linked, snapshot) {
       const forced = dirKey("force", direction);
       const removed = dirKey("remove", direction);
-      const local = linked ? {} : { ...legacyStorage(), ...localPlan() };
+      const local = linked ? {} : { ...legacyStorage(), ...snapshot.plan };
       const stored = (parameter) => linked ? read(parameter) : local[parameter];
       const order = keyList(legacyCarKeys(s.people, direction, new Set(keys(stored(forced))), new Set(keys(stored(removed))))) || ",";
       const orderParam = dirKey("carOrder", direction);
       if (linked) setParam(orderParam, order);
-      else writeStorage({ ...localPlan(), [dirKey("moves", direction)]: local[dirKey("moves", direction)], [orderParam]: order });
+      else writeStorage({ ...snapshot.plan, [dirKey("moves", direction)]: local[dirKey("moves", direction)], [orderParam]: order }, snapshot);
       return order;
     }
 
-    function writeState(changes) {
+    function writeState(changes, snapshot = planSnapshot()) {
       const next = url();
       if (linkedView) {
         for (const [parameter, value] of Object.entries(changes)) next.searchParams.set(parameter, value);
@@ -325,7 +340,7 @@ import BaseLayout from "../layouts/BaseLayout.astro";
         return;
       }
 
-      writeStorage({ ...localPlan(), ...changes });
+      writeStorage({ ...snapshot.plan, ...changes }, snapshot);
       publishLocalPlan();
     }
 
@@ -333,8 +348,9 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       const next = url();
       // Publish the full local plan as a shareable URL. The history entry marks
       // our own reloads, while recipients start a separate shared view.
+      const snapshot = planSnapshot();
       for (const parameter of PLANNER_STATE_PARAMS) {
-        const value = read(parameter);
+        const value = read(parameter, snapshot);
         if (value) next.searchParams.set(parameter, value);
         else next.searchParams.delete(parameter);
       }
@@ -348,24 +364,16 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       }, "", next);
     }
 
-    function write(parameter, value) {
-      writeState({ [parameter]: value });
+    function moveState(direction, moves = "", order = "") {
+      return { [dirKey("moves", direction)]: moves, [dirKey("carOrder", direction)]: order };
     }
 
-    function saveMoves(direction, moves, order) {
-      writeState({ [dirKey("moves", direction)]: moves, [dirKey("carOrder", direction)]: order });
-    }
-
-    function resetMoves(direction = s.direction) {
-      saveMoves(direction, "", "");
-    }
-
-    function keepOtherMoves(direction, personKey) {
+    function otherMoves(direction, personKey, snapshot) {
       const prefix = `${encodeURIComponent(personKey)}:`;
-      const saved = readMoves(direction);
+      const saved = readMoves(direction, snapshot);
       const entries = saved.moves.split(",");
       const moves = entries.filter((entry) => !entry.startsWith(prefix));
-      if (moves.length !== entries.length) saveMoves(direction, moves.join(","), saved.order ?? "");
+      return moves.length === entries.length ? {} : moveState(direction, moves.join(","), saved.order ?? "");
     }
 
     const keys = (value) => (value || "")
@@ -421,11 +429,12 @@ import BaseLayout from "../layouts/BaseLayout.astro";
 
     function plans() {
       for (const direction of ["Hinfahrt", "Rückfahrt"]) {
-        const forced = new Set(keys(read(dirKey("force", direction))));
-        const removed = new Set(keys(read(dirKey("remove", direction))));
-        const base = computePlan(s.people, direction, forced, removed, keys(read(dirKey("disable", direction))));
-        const saved = readMoves(direction);
-        const order = saved.order || (saved.moves ? pinLegacyOrder(direction, saved.linked) : "");
+        const snapshot = planSnapshot();
+        const forced = new Set(keys(read(dirKey("force", direction), snapshot)));
+        const removed = new Set(keys(read(dirKey("remove", direction), snapshot)));
+        const base = computePlan(s.people, direction, forced, removed, keys(read(dirKey("disable", direction), snapshot)));
+        const saved = readMoves(direction, snapshot);
+        const order = saved.order || (saved.moves ? pinLegacyOrder(direction, saved.linked, snapshot) : "");
         const moves = remapLegacyMoves(saved.moves, keys(order), base);
         const resolved = parseMovesFromUrl(moves, base);
         const plan = applyManualMoves(base, resolved);
@@ -473,8 +482,11 @@ import BaseLayout from "../layouts/BaseLayout.astro";
           const direction = button.dataset.enableDirection;
           const disabledKey = decodeURIComponent(button.dataset.enableKey);
           const disableParameter = dirKey("disable", direction);
-          write(disableParameter, keyList(keys(read(disableParameter)).filter((item) => item !== disabledKey)));
-          resetMoves(direction);
+          const snapshot = planSnapshot();
+          writeState({
+            [disableParameter]: keyList(keys(read(disableParameter, snapshot)).filter((item) => item !== disabledKey)),
+            ...moveState(direction),
+          }, snapshot);
           renderPlan();
         };
       });
@@ -502,8 +514,11 @@ import BaseLayout from "../layouts/BaseLayout.astro";
           const direction = button.dataset.includeDirection;
           const personKey = decodeURIComponent(button.dataset.includeKey);
           const parameter = dirKey("remove", direction);
-          keepOtherMoves(direction, personKey);
-          write(parameter, keyList(keys(read(parameter)).filter((item) => item !== personKey)));
+          const snapshot = planSnapshot();
+          writeState({
+            ...otherMoves(direction, personKey, snapshot),
+            [parameter]: keyList(keys(read(parameter, snapshot)).filter((item) => item !== personKey)),
+          }, snapshot);
           renderPlan();
         };
       });
@@ -616,9 +631,12 @@ import BaseLayout from "../layouts/BaseLayout.astro";
           const personKey = decodeURIComponent(button.dataset.key);
           const parameter = dirKey("disable");
           const forced = dirKey("force");
-          write(parameter, keyList([...keys(read(parameter)), personKey]));
-          write(forced, keyList(keys(read(forced)).filter((item) => item !== personKey)));
-          resetMoves();
+          const snapshot = planSnapshot();
+          writeState({
+            [parameter]: keyList([...keys(read(parameter, snapshot)), personKey]),
+            [forced]: keyList(keys(read(forced, snapshot)).filter((item) => item !== personKey)),
+            ...moveState(s.direction),
+          }, snapshot);
           renderPlan();
         };
       });
@@ -651,9 +669,12 @@ import BaseLayout from "../layouts/BaseLayout.astro";
         button.onclick = () => {
           const forced = dirKey("force");
           const disabled = dirKey("disable");
-          write(forced, keyList([...keys(read(forced)), personKey]));
-          write(disabled, keyList(keys(read(disabled)).filter((item) => item !== personKey)));
-          resetMoves();
+          const snapshot = planSnapshot();
+          writeState({
+            [forced]: keyList([...keys(read(forced, snapshot)), personKey]),
+            [disabled]: keyList(keys(read(disabled, snapshot)).filter((item) => item !== personKey)),
+            ...moveState(s.direction),
+          }, snapshot);
           e.move.close();
           renderPlan();
         };
@@ -662,9 +683,12 @@ import BaseLayout from "../layouts/BaseLayout.astro";
         button.onclick = () => {
           const removed = dirKey("remove");
           const forced = dirKey("force");
-          keepOtherMoves(s.direction, personKey);
-          write(removed, keyList([...keys(read(removed)), personKey]));
-          write(forced, keyList(keys(read(forced)).filter((item) => item !== personKey)));
+          const snapshot = planSnapshot();
+          writeState({
+            ...otherMoves(s.direction, personKey, snapshot),
+            [removed]: keyList([...keys(read(removed, snapshot)), personKey]),
+            [forced]: keyList(keys(read(forced, snapshot)).filter((item) => item !== personKey)),
+          }, snapshot);
           e.move.close();
           renderPlan();
         };
@@ -672,7 +696,8 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       e.moveOptions.querySelectorAll("[data-target]").forEach((button) => {
         button.onclick = () => {
           const encoded = encodeURIComponent(personKey);
-          const saved = readMoves(s.direction);
+          const snapshot = planSnapshot();
+          const saved = readMoves(s.direction, snapshot);
           const order = keys(saved.order || carOrder(plan));
           const moves = saved.moves.split(",")
             .filter(Boolean)
@@ -684,7 +709,7 @@ import BaseLayout from "../layouts/BaseLayout.astro";
             if (!order.includes(anchor)) order.push(anchor);
             moves.push(`${encoded}:${order.indexOf(anchor)}`);
           }
-          saveMoves(s.direction, moves.join(","), keyList(order));
+          writeState(moveState(s.direction, moves.join(","), keyList(order)), snapshot);
           e.move.close();
           renderPlan();
         };
@@ -789,6 +814,11 @@ import BaseLayout from "../layouts/BaseLayout.astro";
 
     e.q.oninput = renderPeople;
     e.sync.onclick = load;
+    e.discardDraft.onclick = () => {
+      if (linkedView || !unsavedPlans.delete(storeKey())) return;
+      renderPlan();
+      publishLocalPlan();
+    };
     e.reset.onclick = () => {
       if (e.reset.disabled) return;
       writeState(Object.fromEntries(PLANNER_STATE_PARAMS.map((parameter) => [parameter, ""])));
