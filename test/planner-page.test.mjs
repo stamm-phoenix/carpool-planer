@@ -22,12 +22,39 @@ const people = [
   ["excluded", "Dora", "Wölflinge", 0],
 ].map(([id, Vorname, Gruppen, seats]) => ({ id, Vorname, Gruppen, Nachname: "Test", Hinfahrt: seats, Rückfahrt: seats }));
 
-function browser(query, entries = {}, initialPeople = people, historyState = null, failWrites = false) {
+function browserLocks() {
+  const active = new Map();
+  return {
+    request(name, callback) {
+      return new Promise((resolve, reject) => {
+        const run = async () => {
+          try {
+            resolve(await callback());
+          } catch (error) {
+            reject(error);
+          } finally {
+            const queue = active.get(name);
+            if (queue.length) queue.shift()();
+            else active.delete(name);
+          }
+        };
+        if (active.has(name)) active.get(name).push(run);
+        else {
+          active.set(name, []);
+          run();
+        }
+      });
+    },
+  };
+}
+
+function browser(query, entries = {}, initialPeople = people, historyState = null, failWrites = false, locks = browserLocks()) {
   const elements = new Map();
   const storage = entries instanceof Map ? entries : new Map(Object.entries(entries).map(([key, value]) => [key, JSON.stringify(value)]));
   const location = new URL(`https://test.invalid/?${query}`);
   const requests = [];
   let afterRead;
+  const listeners = new Map();
   let respond = (params) => ({
     events: [{ id: "a", name: "Nord" }, { id: "b", name: "Süd" }],
     columns: [{ id: hin }, { id: rueck }, { id: "alternative" }],
@@ -52,7 +79,8 @@ function browser(query, entries = {}, initialPeople = people, historyState = nul
     return elements.get(id);
   };
   const globals = {
-    planner, URL, URLSearchParams, location,
+    planner, URL, URLSearchParams, location, navigator: { locks },
+    addEventListener: (event, handler) => listeners.set(event, handler),
     history: { get state() { return historyState; }, replaceState: (state, _title, url) => { historyState = state; location.href = url.href; } },
     localStorage: {
       getItem: (key) => {
@@ -80,10 +108,11 @@ function browser(query, entries = {}, initialPeople = people, historyState = nul
     allowWrites() { failWrites = false; },
     afterStorageRead(callback) { afterRead = callback; },
     reload(persons = initialPeople) {
-      return browser(location.search, storage, persons, historyState, failWrites);
+      listeners.get("pagehide")?.();
+      return browser(location.search, storage, persons, historyState, failWrites, locks);
     },
     tab(query) {
-      return browser(query, storage, initialPeople);
+      return browser(query, storage, initialPeople, null, false, locks);
     },
     open(query, persons = initialPeople, state = null) {
       return browser(query, Object.fromEntries([...storage].map(([key, value]) => [key, JSON.parse(value)])), persons, state);
@@ -487,4 +516,73 @@ test("an older draft with unknown base can explicitly yield to the saved plan", 
   assert.match(app.csv().split("\n\n")[0], /Dora Test/);
   assert.doesNotMatch(app.csv().split("\n\n")[0], /Cem Test/);
   assert.deepEqual(JSON.parse(app.storage.get(key)), saved);
+});
+
+test("two simultaneous writers validate while holding one lock for the context", async () => {
+  const locks = browserLocks();
+  const key = contextKey("a");
+  const a = browser("event=a", {}, people, null, false, locks);
+  const b = a.tab("event=a");
+  await Promise.all([a.ready, b.ready]);
+  let release;
+  const gate = locks.request(key, () => new Promise((resolve) => { release = resolve; }));
+  a.exclude("excluded");
+  b.exclude("rider");
+  assert.equal(a.storage.has(key), false);
+  release();
+  await gate;
+  await locks.request(key, () => {});
+  assert.equal(JSON.parse(a.storage.get(key)).removeHin, "excluded");
+  assert.doesNotMatch(b.csv().split("\n\n")[0], /Cem Test/);
+  assert.match(b.element("storage-warning").textContent, /anderen Tab/);
+});
+
+test("rapid edits queued under a lock survive event navigation and supersede the earlier save", async () => {
+  const locks = browserLocks();
+  const key = contextKey("a");
+  const app = browser("event=a", {}, people, null, false, locks);
+  await app.ready;
+  let release;
+  const gate = locks.request(key, () => new Promise((resolve) => { release = resolve; }));
+  app.exclude("excluded");
+  app.exclude("rider");
+  app.element("event").value = "b";
+  await app.element("event").onchange();
+  release();
+  await gate;
+  await locks.request(key, () => {});
+  assert.equal(app.location.searchParams.get("event"), "b");
+  assert.equal(app.location.searchParams.has("removeHin"), false);
+  assert.equal(JSON.parse(app.storage.get(key)).removeHin, "excluded,rider");
+});
+
+test("reloading during a queued write retains both edits without letting the old page save", async () => {
+  const locks = browserLocks();
+  const key = contextKey("a");
+  let app = browser("event=a", {}, people, null, false, locks);
+  await app.ready;
+  let release;
+  const gate = locks.request(key, () => new Promise((resolve) => { release = resolve; }));
+  app.exclude("excluded");
+  app = app.reload();
+  await app.ready;
+  app.exclude("rider");
+  release();
+  await gate;
+  await locks.request(key, () => {});
+  assert.equal(JSON.parse(app.storage.get(key)).removeHin, "excluded,rider");
+});
+
+test("unavailable locks keep a tab draft and leave shared storage unchanged", async () => {
+  for (const locks of [null, { request: async () => { throw new Error("Lock denied"); } }]) {
+    const key = contextKey("a");
+    const saved = { removeHin: "rider" };
+    let app = browser("event=a", { [key]: saved }, people, null, false, locks);
+    await app.ready;
+    app.exclude("excluded");
+    app = app.reload();
+    await app.ready;
+    assert.deepEqual(JSON.parse(app.storage.get(key)), saved);
+    assert.doesNotMatch(app.csv().split("\n\n")[0], /Dora Test|Cem Test/);
+  }
 });

@@ -154,7 +154,7 @@ import BaseLayout from "../layouts/BaseLayout.astro";
 
     let loadVersion = 0;
     let loadedContext = "";
-    const legacyContexts = new Map();
+    const legacyContexts = new Map(history.state?.carpoolLegacyContexts ?? []);
     let linkedView = false;
     let mappingFromOtherEvent = false;
     const $ = (id) => document.getElementById(id);
@@ -218,50 +218,64 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       const next = url();
       for (const parameter of PLANNER_STATE_PARAMS) next.searchParams.delete(parameter);
       next.searchParams.delete("plan");
-      history.replaceState({ carpoolDrafts: [...unsavedPlans] }, "", next);
+      history.replaceState({ carpoolDrafts: [...unsavedPlans], carpoolLegacyContexts: [...legacyContexts] }, "", next);
     }
 
-    function readStorage(storageKey) {
+    function storageSnapshot(storageKey) {
       try {
-        return JSON.parse(localStorage.getItem(storageKey) || "{}") ?? {};
+        const plan = JSON.parse(localStorage.getItem(storageKey) || "{}") ?? {};
+        return { plan, base: JSON.stringify(plan) };
       } catch {
-        return {};
+        return { plan: {}, base: null };
       }
     }
 
+    const readStorage = (storageKey) => storageSnapshot(storageKey).plan;
     const unsavedPlans = new Map(history.state?.carpoolDrafts ?? []);
+    let pageGeneration = 0;
+    addEventListener("pagehide", () => { pageGeneration += 1; });
 
     function planSnapshot() {
       if (linkedView) return { plan: {} };
       const context = storeKey();
-      const draft = unsavedPlans.get(context);
-      if (draft) return draft;
-      const plan = readStorage(context);
-      return { plan, base: JSON.stringify(plan) };
+      return unsavedPlans.get(context) ?? storageSnapshot(context);
     }
 
     function draftConflicts(draft, saved) {
-      return draft.base !== JSON.stringify(saved);
+      return draft.base === null || draft.base !== saved.base;
+    }
+
+    async function withStorageLock(context, write) {
+      const generation = pageGeneration;
+      try {
+        await navigator.locks?.request(context, () => {
+          if (generation === pageGeneration) write();
+        });
+      } catch {
+        // Keep the draft if the browser cannot acquire a lock or write.
+      }
+    }
+
+    function persistDrafts() {
+      history.replaceState({ ...history.state, carpoolDrafts: [...unsavedPlans] }, "", url());
     }
 
     function writeStorage(state, snapshot) {
       const context = storeKey();
-      const saved = readStorage(context);
-      const hadDraft = unsavedPlans.has(context);
       const pending = { base: snapshot.base, plan: state };
-      if (draftConflicts(snapshot, saved)) {
-        unsavedPlans.set(context, pending);
-      } else {
+      unsavedPlans.set(context, pending);
+      persistDrafts();
+      void withStorageLock(context, () => {
+        if (unsavedPlans.get(context) !== pending) return;
         try {
+          if (draftConflicts(pending, storageSnapshot(context))) return;
           localStorage.setItem(context, JSON.stringify(state));
           unsavedPlans.delete(context);
-        } catch {
-          unsavedPlans.set(context, pending);
+          persistDrafts();
+        } finally {
+          if (context === storeKey()) renderStorageWarning();
         }
-      }
-      if (hadDraft || unsavedPlans.has(context)) {
-        history.replaceState({ ...history.state, carpoolDrafts: [...unsavedPlans] }, "", url());
-      }
+      });
     }
 
     function renderStorageWarning() {
@@ -269,11 +283,11 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       e.storageNotice.classList.toggle("hidden", !draft);
       if (!draft) return;
       if (draft.base === null) {
-        e.storageWarning.textContent = "Der Ausgangsstand dieses älteren Entwurfs ist unbekannt. Deine Änderungen bleiben als Entwurf in diesem Tab.";
-      } else if (draftConflicts(draft, readStorage(storeKey()))) {
+        e.storageWarning.textContent = "Der Ausgangsstand dieses Entwurfs ist unbekannt. Deine Änderungen bleiben als Entwurf in diesem Tab.";
+      } else if (draftConflicts(draft, storageSnapshot(storeKey()))) {
         e.storageWarning.textContent = "Der gespeicherte Plan wurde in einem anderen Tab geändert. Deine Änderungen bleiben als Entwurf in diesem Tab.";
       } else {
-        e.storageWarning.textContent = "Der Plan konnte nicht im Browser gespeichert werden. Deine Änderungen bleiben als Entwurf in diesem Tab.";
+        e.storageWarning.textContent = "Deine Änderungen sind als Entwurf in diesem Tab gesichert.";
       }
     }
 
@@ -290,11 +304,14 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       const storageKey = `carpool-legacy-context:${s.event}`;
       if (readStorage(storageKey).context) return;
       const context = legacyContext();
-      try {
-        localStorage.setItem(storageKey, JSON.stringify({ context }));
-      } catch {
-        // The binding still applies for this page session.
-      }
+      legacyContexts.set(s.event, context);
+      history.replaceState({ ...history.state, carpoolLegacyContexts: [...legacyContexts] }, "", url());
+      void withStorageLock(storageKey, () => {
+        const saved = storageSnapshot(storageKey);
+        if (saved.base !== null && !saved.plan.context) {
+          localStorage.setItem(storageKey, JSON.stringify({ context }));
+        }
+      });
     }
 
     function legacyStorage() {
@@ -361,6 +378,7 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       history.replaceState({
         carpoolLocalContext: storeKey(),
         carpoolDrafts: [...unsavedPlans],
+        carpoolLegacyContexts: [...legacyContexts],
       }, "", next);
     }
 
@@ -887,7 +905,7 @@ import BaseLayout from "../layouts/BaseLayout.astro";
         linkedView = (params.get("plan") === "1" || PLANNER_STATE_PARAMS.some((parameter) => params.has(parameter))) &&
           history.state?.carpoolLocalContext !== storeKey();
         if (!linkedView) {
-          if (!mappingFromOtherEvent) legacyContexts.set(s.event, storeKey());
+          if (!mappingFromOtherEvent && !legacyContexts.has(s.event)) legacyContexts.set(s.event, storeKey());
           if (history.state?.carpoolLocalContext === storeKey() && history.state.carpoolUnsaved) {
             const plan = Object.fromEntries(PLANNER_STATE_PARAMS
               .map((parameter) => [parameter, params.get(parameter) ?? ""]));
