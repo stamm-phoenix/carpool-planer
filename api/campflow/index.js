@@ -88,7 +88,8 @@ async function fetchParticipants(listId, token, columnMapping) {
 async function fetchColumns(listId, token) {
   try {
     const jsonData = await fetchCampflow(`/lists/${listId}/columns`, token);
-    return (jsonData.data ?? []).map((c) => ({ id: c.id, name: c.name, type: c.type }));
+    const columns = (jsonData.data ?? []).map((c) => ({ id: c.id, name: c.name, type: c.type }));
+    return { columns, columnsInferred: false };
   } catch {
     const jsonData = await fetchCampflow(`/lists/${listId}/persons?per_page=100`, token);
     const stats = new Map();
@@ -98,16 +99,18 @@ async function fetchColumns(listId, token) {
         if (!key.startsWith("col_")) continue;
         const prev = stats.get(key) ?? { numeric: 0, total: 0 };
         prev.total += 1;
-        if (typeof value === "number" || value === null || value === "") {
+        if (typeof value === "number" || value === null ||
+            (typeof value === "string" && Number.isFinite(Number(value.replace(",", ".").trim())))) {
           prev.numeric += 1;
         }
         stats.set(key, prev);
       }
     }
 
-    return Array.from(stats.entries())
+    const columns = Array.from(stats.entries())
       .filter(([, s]) => s.total > 0 && s.numeric / s.total >= 0.8)
       .map(([id]) => ({ id, name: id, type: "number" }));
+    return { columns, columnsInferred: true };
   }
 }
 
@@ -143,18 +146,17 @@ module.exports = async function (context, req) {
     }
 
     if (action === "columns") {
-      const columns = await fetchColumns(eventId, token);
-      context.res = json(200, { columns });
+      context.res = json(200, await fetchColumns(eventId, token));
       return;
     }
 
-    const [events, columns, participants] = await Promise.all([
+    const [events, columnResult, participants] = await Promise.all([
       fetchEvents(token),
       fetchColumns(eventId, token),
       fetchParticipants(eventId, token, columnMapping)
     ]);
 
-    context.res = json(200, { events, columns, participants, columnMapping });
+    context.res = json(200, { events, ...columnResult, participants, columnMapping });
   } catch (error) {
     context.log.error(error);
     context.res = json(500, { error: error instanceof Error ? error.message : "Unknown Campflow error" });

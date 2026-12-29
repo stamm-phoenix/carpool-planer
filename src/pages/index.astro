@@ -43,6 +43,7 @@ import BaseLayout from "../layouts/BaseLayout.astro";
           <p>Das eigene Kind bleibt immer im Auto des Elternteils.</p>
         </div>
         <div>
+          <button id="reset-moves" type="button" class="link-btn" disabled>Plan zurücksetzen</button>
           <button id="copy" class="link-btn" disabled>CSV kopieren</button>
           <button id="download" class="link-btn" disabled>CSV laden</button>
         </div>
@@ -151,6 +152,7 @@ import BaseLayout from "../layouts/BaseLayout.astro";
     let loadedContext = "";
     const legacyContexts = new Map();
     let linkedView = false;
+    let mappingFromOtherEvent = false;
     const $ = (id) => document.getElementById(id);
     const e = {
       error: $("error"),
@@ -171,6 +173,7 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       hin: $("hin-col"),
       rueck: $("rueck-col"),
       sync: $("sync"),
+      reset: $("reset-moves"),
       copy: $("copy"),
       download: $("download"),
       disabledCars: $("disabled-cars"),
@@ -314,7 +317,10 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       next.searchParams.set("event", s.event);
       next.searchParams.set("hinCol", s.mapping.hinfahrtColumn);
       next.searchParams.set("rueckCol", s.mapping.rueckfahrtColumn);
-      history.replaceState({ carpoolLocalContext: storeKey() }, "", next);
+      history.replaceState({
+        carpoolLocalContext: storeKey(),
+        carpoolUnsaved: unsavedPlans.has(storeKey()),
+      }, "", next);
     }
 
     function write(parameter, value) {
@@ -484,6 +490,7 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       });
 
       const hasPlan = loadedContext === storeKey();
+      e.reset.disabled = !hasPlan;
       e.copy.disabled = !hasPlan;
       e.download.disabled = !hasPlan;
       e.unassignedWrap.classList.toggle("hidden", !hasPlan);
@@ -562,12 +569,7 @@ import BaseLayout from "../layouts/BaseLayout.astro";
 
     function renderSettings() {
       e.event.innerHTML = s.events.map((event) => `<option value="${esc(event.id)}" ${event.id === s.event ? "selected" : ""}>${esc(event.name)}</option>`).join("");
-      const columns = s.columns.length
-        ? s.columns
-        : [
-          { id: s.mapping.hinfahrtColumn, name: "Hinfahrt" },
-          { id: s.mapping.rueckfahrtColumn, name: "Rückfahrt" },
-        ];
+      const columns = s.columns;
       const options = [...new Map(columns.map((column) => [column.id, column])).values()]
         .map((column) => `<option value="${esc(column.id)}">${esc(column.name || column.id)}</option>`)
         .join("");
@@ -682,9 +684,19 @@ import BaseLayout from "../layouts/BaseLayout.astro";
         const columnsResponse = await api({ action: "columns", event: s.event });
         if (version !== loadVersion) return false;
         s.columns = columnsResponse.columns || [];
+        const { hinfahrtColumn, rueckfahrtColumn } = s.mapping;
+        if (columnsResponse.columnsInferred && !mappingFromOtherEvent) {
+          const known = new Set(s.columns.map((column) => column.id));
+          const configured = [
+            [hinfahrtColumn, hinfahrtColumn === DEF.hinfahrtColumn ? "Hinfahrt" : hinfahrtColumn],
+            [rueckfahrtColumn, rueckfahrtColumn === DEF.rueckfahrtColumn ? "Rückfahrt" : rueckfahrtColumn],
+          ];
+          s.columns = [...s.columns, ...configured
+            .filter(([id]) => id && !known.has(id))
+            .map(([id, name]) => ({ id, name }))];
+        }
         renderSettings();
 
-        const { hinfahrtColumn, rueckfahrtColumn } = s.mapping;
         const offered = new Set(s.columns.map((column) => column.id));
         if (![hinfahrtColumn, rueckfahrtColumn].every((id) => id && offered.has(id))) {
           loadedContext = "";
@@ -706,6 +718,8 @@ import BaseLayout from "../layouts/BaseLayout.astro";
         });
         if (version !== loadVersion) return false;
         s.people = normalize(peopleResponse.participants);
+        if (mappingFromOtherEvent) writeFieldParams();
+        mappingFromOtherEvent = false;
         loadedContext = context;
         bindLegacyContext();
         if (e.move.open) e.move.close();
@@ -748,12 +762,27 @@ import BaseLayout from "../layouts/BaseLayout.astro";
 
     e.q.oninput = renderPeople;
     e.sync.onclick = load;
+    e.reset.onclick = () => {
+      if (e.reset.disabled) return;
+      writeState(Object.fromEntries(PLANNER_STATE_PARAMS.map((parameter) => [parameter, ""])));
+      renderPlan();
+    };
+
+    function writeFieldParams(hinfahrt = s.mapping.hinfahrtColumn, rueckfahrt = s.mapping.rueckfahrtColumn) {
+      const next = url();
+      next.searchParams.set("hinCol", hinfahrt);
+      next.searchParams.set("rueckCol", rueckfahrt);
+      history.replaceState(history.state, "", next);
+    }
+
     e.event.onchange = async () => {
       s.event = e.event.value;
+      mappingFromOtherEvent = true;
       s.columns = [];
       renderSettings();
       s.name = s.events.find((event) => event.id === s.event)?.name || "";
       setParam("event", s.event);
+      writeFieldParams("", "");
       clearPlannerParams();
       await load();
     };
@@ -761,8 +790,7 @@ import BaseLayout from "../layouts/BaseLayout.astro";
     const colChange = async () => {
       s.mapping.hinfahrtColumn = e.hin.value;
       s.mapping.rueckfahrtColumn = e.rueck.value;
-      setParam("hinCol", e.hin.value);
-      setParam("rueckCol", e.rueck.value);
+      writeFieldParams();
       clearPlannerParams();
       await load();
     };
@@ -793,7 +821,13 @@ import BaseLayout from "../layouts/BaseLayout.astro";
         const params = url().searchParams;
         linkedView = (params.get("plan") === "1" || PLANNER_STATE_PARAMS.some((parameter) => params.has(parameter))) &&
           history.state?.carpoolLocalContext !== storeKey();
-        if (!linkedView) legacyContexts.set(s.event, storeKey());
+        if (!linkedView) {
+          legacyContexts.set(s.event, storeKey());
+          if (history.state?.carpoolLocalContext === storeKey() && history.state.carpoolUnsaved) {
+            unsavedPlans.set(storeKey(), Object.fromEntries(PLANNER_STATE_PARAMS
+              .map((parameter) => [parameter, params.get(parameter) ?? ""])));
+          }
+        }
         renderSettings();
         e.sync.disabled = false;
         await load();

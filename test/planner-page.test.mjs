@@ -22,7 +22,7 @@ const people = [
   ["excluded", "Dora", "Wölflinge", 0],
 ].map(([id, Vorname, Gruppen, seats]) => ({ id, Vorname, Gruppen, Nachname: "Test", Hinfahrt: seats, Rückfahrt: seats }));
 
-function browser(query, entries = {}, initialPeople = people, historyState = null) {
+function browser(query, entries = {}, initialPeople = people, historyState = null, failWrites = false) {
   const elements = new Map();
   const storage = entries instanceof Map ? entries : new Map(Object.entries(entries).map(([key, value]) => [key, JSON.stringify(value)]));
   const location = new URL(`https://test.invalid/?${query}`);
@@ -55,7 +55,7 @@ function browser(query, entries = {}, initialPeople = people, historyState = nul
     history: { get state() { return historyState; }, replaceState: (state, _title, url) => { historyState = state; location.href = url.href; } },
     localStorage: {
       getItem: (key) => storage.get(key) ?? null,
-      setItem: (key, value) => storage.set(key, value),
+      setItem: (key, value) => { if (failWrites) throw new Error("Quota exceeded"); storage.set(key, value); },
       removeItem: (key) => storage.delete(key),
     },
     document: { getElementById: element, querySelectorAll: () => [] },
@@ -65,7 +65,7 @@ function browser(query, entries = {}, initialPeople = people, historyState = nul
       const data = await respond(params);
       return data === null
         ? { ok: false, status: 503, json: async () => ({ error: "Test-Ausfall" }) }
-        : { ok: true, json: async () => ({ [params.get("action")]: data }) };
+        : { ok: true, json: async () => ({ [params.get("action")]: data, columnsInferred: data.inferred }) };
     },
   };
   const globalsContext = vm.createContext(globals);
@@ -73,7 +73,7 @@ function browser(query, entries = {}, initialPeople = people, historyState = nul
   return {
     ready, element, location, storage, requests,
     reload(persons = initialPeople) {
-      return browser(location.search, storage, persons, historyState);
+      return browser(location.search, storage, persons, historyState, failWrites);
     },
     tab(query) {
       return browser(query, storage, initialPeople);
@@ -326,4 +326,73 @@ test("switching events with different fields blocks export until both fields are
   await app.element("rueck-col").onchange();
   assert.equal(app.element("download").disabled, false);
   assert.equal(app.requests.filter((p) => p.get("action") === "participants").at(-1).get("rueckCol"), "b-rueck");
+});
+
+test("failed storage writes preserve the edited plan over reload without reviving old exclusions", async () => {
+  const local = { removeHin: "excluded", movesHin: "rider:l", carOrderHin: "parent,leader" };
+  let app = browser("event=a", { [contextKey("a")]: local }, people, null, true);
+  await app.ready;
+  app.exclude("other");
+  app = app.reload();
+  await app.ready;
+  const outbound = app.csv().split("\n\n")[0];
+  assert.doesNotMatch(outbound, /Bea Test|Dora Test/);
+  assert.match(outbound, /Ohne Platz,Cem Test/);
+  assert.deepEqual(JSON.parse(app.storage.get(contextKey("a"))), local);
+});
+
+test("inferred columns can be empty or incomplete for an existing configured link", async () => {
+  for (const columns of [[], [{ id: "col_test_hin" }]]) {
+    const app = browser("event=a&hinCol=col_test_hin&rueckCol=col_test_rueck");
+    app.setResponse((params, previous) => params.get("action") === "columns"
+      ? Object.assign(columns, { inferred: true }) : previous(params));
+    await app.ready;
+    assert.equal(app.element("download").disabled, false);
+    assert.equal(app.element("rueck-col").value, "col_test_rueck");
+    assert.equal(app.requests.find((p) => p.get("action") === "participants").get("rueckCol"), "col_test_rueck");
+  }
+});
+
+test("explicit reset restores the automatic plan and creates a shareable empty plan", async () => {
+  let app = browser("event=a", { [contextKey("a")]: { removeHin: "excluded", movesHin: "rider:l", carOrderHin: "parent,leader" } });
+  await app.ready;
+  app.element("reset-moves").onclick();
+  app = app.reload();
+  await app.ready;
+  assert.match(app.csv().split("\n\n")[0], /Dora Test/);
+  assert.doesNotMatch(app.csv(), /Ohne Platz,Cem Test/);
+  assert.equal(app.location.searchParams.get("plan"), "1");
+  const recipient = app.open(app.location.search);
+  await recipient.ready;
+  assert.equal(recipient.csv(), app.csv());
+});
+
+test("an inferred list cannot validate fields inherited from another event", async () => {
+  const app = browser("event=a");
+  await app.ready;
+  app.setResponse((params, previous) => params.get("event") === "b" && params.get("action") === "columns"
+    ? Object.assign([{ id: "b-hin" }], { inferred: true }) : previous(params));
+  app.element("event").value = "b";
+  await app.element("event").onchange();
+  assert.equal(app.element("download").disabled, true);
+  assert.equal(app.location.searchParams.get("rueckCol"), "");
+  assert.equal(app.requests.filter((p) => p.get("event") === "b" && p.get("action") === "participants").length, 0);
+});
+
+test("Campflow proxy marks inferred columns and recognizes numeric strings", async () => {
+  const source = readFileSync(new URL("../api/campflow/index.js", import.meta.url), "utf8");
+  const module = {};
+  vm.runInNewContext(source, {
+    module,
+    process: { env: { CAMPFLOW_TOKEN: "test-token" } },
+    fetch: async (target) => target.endsWith("/columns")
+      ? { ok: false, status: 503 }
+      : { ok: true, json: async () => ({ data: [{ col_hin: " 2,0 ", col_note: "Text" }] }) },
+  });
+  const context = { log: { error: assert.fail } };
+  await module.exports(context, { query: { action: "columns", event: "a" } });
+  assert.equal(context.res.status, 200);
+  const body = JSON.parse(context.res.body);
+  assert.equal(body.columnsInferred, true);
+  assert.deepEqual(body.columns.map(({ id }) => id), ["col_hin"]);
 });
