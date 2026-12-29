@@ -72,6 +72,7 @@ function browser(query, entries = {}, initialPeople = people, historyState = nul
   const ready = vm.runInContext(pageScript, globalsContext);
   return {
     ready, element, location, storage, requests,
+    allowWrites() { failWrites = false; },
     reload(persons = initialPeople) {
       return browser(location.search, storage, persons, historyState, failWrites);
     },
@@ -395,4 +396,55 @@ test("Campflow proxy marks inferred columns and recognizes numeric strings", asy
   const body = JSON.parse(context.res.body);
   assert.equal(body.columnsInferred, true);
   assert.deepEqual(body.columns.map(({ id }) => id), ["col_hin"]);
+});
+
+test("an unsaved draft cannot overwrite newer edits from another tab after reload", async () => {
+  let first = browser("event=a", {}, people, null, true);
+  await first.ready;
+  first.exclude("excluded");
+  first = first.reload();
+  await first.ready;
+  const second = first.tab("event=a");
+  await second.ready;
+  second.exclude("rider");
+  first.allowWrites();
+  first.exclude("other");
+  assert.equal(JSON.parse(first.storage.get(contextKey("a"))).removeHin, "rider");
+  assert.doesNotMatch(first.csv().split("\n\n")[0], /Dora Test|Bea Test/);
+  assert.match(first.element("storage-warning").textContent, /anderen Tab/);
+  first = first.reload();
+  await first.ready;
+  assert.doesNotMatch(first.csv().split("\n\n")[0], /Dora Test|Bea Test/);
+});
+
+test("an unsaved draft survives leaving its event and reloading the other event", async () => {
+  let app = browser("event=a", {}, people, null, true);
+  await app.ready;
+  app.exclude("excluded");
+  app.element("event").value = "b";
+  await app.element("event").onchange();
+  app = app.reload();
+  await app.ready;
+  app.element("event").value = "a";
+  await app.element("event").onchange();
+  assert.doesNotMatch(app.csv().split("\n\n")[0], /Dora Test/);
+  app.allowWrites();
+  app.exclude("other");
+  assert.equal(JSON.parse(app.storage.get(contextKey("a"))).removeHin, "excluded,other");
+});
+
+test("a missing event in a shared link cannot validate foreign fields against inferred columns", async () => {
+  const app = browser("event=removed-event&hinCol=col_old_hin&rueckCol=col_old_rueck&plan=1");
+  app.setResponse((params, previous) => params.get("action") === "columns"
+    ? Object.assign([{ id: "col_b_hin" }, { id: "col_b_rueck" }], { inferred: true }) : previous(params));
+  await app.ready;
+  assert.equal(app.element("download").disabled, true);
+  assert.equal(app.location.searchParams.get("event"), "a");
+  assert.equal(app.requests.filter((p) => p.get("action") === "participants").length, 0);
+  app.element("hin-col").value = "col_b_hin";
+  await app.element("hin-col").onchange();
+  assert.equal(app.element("copy").disabled, true);
+  app.element("rueck-col").value = "col_b_rueck";
+  await app.element("rueck-col").onchange();
+  assert.equal(app.element("download").disabled, false);
 });

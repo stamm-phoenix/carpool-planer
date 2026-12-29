@@ -35,6 +35,7 @@ import BaseLayout from "../layouts/BaseLayout.astro";
         <button data-direction="Rückfahrt">Rückfahrt</button>
       </div>
       <div id="summary" class="summary"></div>
+      <p id="storage-warning" class="hidden" role="status"></p>
       <p id="move-warning" class="hidden" role="status">Einige gespeicherte Zuordnungen passen nicht zum aktuellen Plan.</p>
 
       <div class="section-head">
@@ -162,6 +163,7 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       liveText: $("live-text"),
       summary: $("summary"),
       moveWarning: $("move-warning"),
+      storageWarning: $("storage-warning"),
       cars: $("cars"),
       unassigned: $("unassigned"),
       unassignedCount: $("unassigned-count"),
@@ -211,7 +213,7 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       const next = url();
       for (const parameter of PLANNER_STATE_PARAMS) next.searchParams.delete(parameter);
       next.searchParams.delete("plan");
-      history.replaceState({}, "", next);
+      history.replaceState({ carpoolDrafts: [...unsavedPlans] }, "", next);
     }
 
     function readStorage(storageKey) {
@@ -222,19 +224,42 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       }
     }
 
-    const unsavedPlans = new Map();
+    const unsavedPlans = new Map(history.state?.carpoolDrafts ?? []);
 
     function localPlan() {
-      return unsavedPlans.get(storeKey()) ?? readStorage(storeKey());
+      return unsavedPlans.get(storeKey())?.plan ?? readStorage(storeKey());
+    }
+
+    function draftConflicts(draft, saved) {
+      return draft && draft.base !== JSON.stringify(saved);
     }
 
     function writeStorage(state) {
-      try {
-        localStorage.setItem(storeKey(), JSON.stringify(state));
-        unsavedPlans.delete(storeKey());
-      } catch {
-        unsavedPlans.set(storeKey(), state);
+      const context = storeKey();
+      const saved = readStorage(context);
+      const draft = unsavedPlans.get(context);
+      if (draftConflicts(draft, saved)) {
+        unsavedPlans.set(context, { ...draft, plan: state });
+      } else {
+        try {
+          localStorage.setItem(context, JSON.stringify(state));
+          unsavedPlans.delete(context);
+        } catch {
+          unsavedPlans.set(context, { base: JSON.stringify(saved), plan: state });
+        }
       }
+      if (draft || unsavedPlans.has(context)) {
+        history.replaceState({ ...history.state, carpoolDrafts: [...unsavedPlans] }, "", url());
+      }
+    }
+
+    function renderStorageWarning() {
+      const draft = linkedView ? undefined : unsavedPlans.get(storeKey());
+      e.storageWarning.classList.toggle("hidden", !draft);
+      if (!draft) return;
+      e.storageWarning.textContent = draftConflicts(draft, readStorage(storeKey()))
+        ? "Der gespeicherte Plan wurde in einem anderen Tab geändert. Deine Änderungen bleiben als Entwurf in diesem Tab."
+        : "Der Plan konnte nicht im Browser gespeichert werden. Deine Änderungen bleiben als Entwurf in diesem Tab.";
     }
 
     function legacyContext() {
@@ -319,7 +344,7 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       next.searchParams.set("rueckCol", s.mapping.rueckfahrtColumn);
       history.replaceState({
         carpoolLocalContext: storeKey(),
-        carpoolUnsaved: unsavedPlans.has(storeKey()),
+        carpoolDrafts: [...unsavedPlans],
       }, "", next);
     }
 
@@ -495,6 +520,7 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       e.download.disabled = !hasPlan;
       e.unassignedWrap.classList.toggle("hidden", !hasPlan);
       if (!hasPlan) {
+        renderStorageWarning();
         e.moveWarning.classList.add("hidden");
         e.summary.replaceChildren();
         e.cars.replaceChildren();
@@ -507,6 +533,7 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       }
 
       plans();
+      renderStorageWarning();
       e.moveWarning.classList.toggle("hidden", !s.moveWarnings[s.direction]);
       const plan = s.plans[s.direction];
       const used = plan.cars.reduce((count, car) => count + car.passengers.length, 0);
@@ -775,16 +802,22 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       history.replaceState(history.state, "", next);
     }
 
-    e.event.onchange = async () => {
-      s.event = e.event.value;
+    function switchEvent(event) {
+      s.event = event.id;
+      s.name = event.name;
       mappingFromOtherEvent = true;
       s.columns = [];
-      renderSettings();
-      s.name = s.events.find((event) => event.id === s.event)?.name || "";
       setParam("event", s.event);
       writeFieldParams("", "");
       clearPlannerParams();
-      await load();
+    }
+
+    e.event.onchange = () => {
+      const event = s.events.find((candidate) => candidate.id === e.event.value);
+      if (!event) return;
+      switchEvent(event);
+      renderSettings();
+      return load();
     };
 
     const colChange = async () => {
@@ -813,19 +846,22 @@ import BaseLayout from "../layouts/BaseLayout.astro";
         s.events = response.events || [];
         const found = s.events.find((event) => event.id === param("event")) || s.events[0];
         if (!found) throw new Error("Keine Campflow-Events verfügbar");
-        if (param("event") && param("event") !== found.id) clearPlannerParams();
-        s.event = found.id;
-        s.name = found.name;
         s.mapping.hinfahrtColumn = param("hinCol", DEF.hinfahrtColumn);
         s.mapping.rueckfahrtColumn = param("rueckCol", DEF.rueckfahrtColumn);
+        if (param("event") && param("event") !== found.id) switchEvent(found);
+        else {
+          s.event = found.id;
+          s.name = found.name;
+        }
         const params = url().searchParams;
         linkedView = (params.get("plan") === "1" || PLANNER_STATE_PARAMS.some((parameter) => params.has(parameter))) &&
           history.state?.carpoolLocalContext !== storeKey();
         if (!linkedView) {
-          legacyContexts.set(s.event, storeKey());
+          if (!mappingFromOtherEvent) legacyContexts.set(s.event, storeKey());
           if (history.state?.carpoolLocalContext === storeKey() && history.state.carpoolUnsaved) {
-            unsavedPlans.set(storeKey(), Object.fromEntries(PLANNER_STATE_PARAMS
-              .map((parameter) => [parameter, params.get(parameter) ?? ""])));
+            const plan = Object.fromEntries(PLANNER_STATE_PARAMS
+              .map((parameter) => [parameter, params.get(parameter) ?? ""]));
+            unsavedPlans.set(storeKey(), { base: null, plan });
           }
         }
         renderSettings();
