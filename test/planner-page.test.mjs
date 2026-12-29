@@ -22,7 +22,7 @@ const people = [
   ["excluded", "Dora", "Wölflinge", 0],
 ].map(([id, Vorname, Gruppen, seats]) => ({ id, Vorname, Gruppen, Nachname: "Test", Hinfahrt: seats, Rückfahrt: seats }));
 
-function browser(query, entries = {}, initialPeople = people) {
+function browser(query, entries = {}, initialPeople = people, historyState = null) {
   const elements = new Map();
   const storage = new Map(Object.entries(entries).map(([key, value]) => [key, JSON.stringify(value)]));
   const location = new URL(`https://test.invalid/?${query}`);
@@ -47,7 +47,7 @@ function browser(query, entries = {}, initialPeople = people) {
   };
   const globals = {
     planner, URL, URLSearchParams, location,
-    history: { replaceState: (_state, _title, url) => { location.href = url.href; } },
+    history: { get state() { return historyState; }, replaceState: (state, _title, url) => { historyState = state; location.href = url.href; } },
     localStorage: {
       getItem: (key) => storage.get(key) ?? null,
       setItem: (key, value) => storage.set(key, value),
@@ -68,7 +68,10 @@ function browser(query, entries = {}, initialPeople = people) {
   return {
     ready, element, location, storage, requests,
     reload(persons = initialPeople) {
-      return browser(location.search, Object.fromEntries([...storage].map(([key, value]) => [key, JSON.parse(value)])), persons);
+      return this.open(location.search, persons, historyState);
+    },
+    open(query, persons = initialPeople, state = null) {
+      return browser(query, Object.fromEntries([...storage].map(([key, value]) => [key, JSON.parse(value)])), persons, state);
     },
     exclude(personKey) {
       const button = {};
@@ -225,4 +228,54 @@ test("legacy exclusions stay bound to the first field mapping after reload", asy
   app.element("hin-col").value = "alternative";
   await app.element("hin-col").onchange();
   assert.doesNotMatch(app.csv().split("\n\n")[0], /Dora Test/);
+});
+
+test("the same shared legacy link produces the same result in two browser profiles", async () => {
+  const link = "event=a&forceHin=other,leader&movesHin=rider:1";
+  const fresh = browser(link);
+  const local = browser(link, { [contextKey("a")]: { removeHin: "other" } });
+  await Promise.all([fresh.ready, local.ready]);
+  assert.equal(local.csv(), fresh.csv());
+  assert.equal(local.element("move-warning").classList.hidden, fresh.element("move-warning").classList.hidden);
+});
+
+test("sharing after a local edit includes existing moves and the new exclusion", async () => {
+  const app = browser("event=a", { [contextKey("a")]: { movesHin: "rider:l", carOrderHin: "parent,leader" } });
+  await app.ready;
+  app.exclude("excluded");
+  const recipient = browser(app.location.search);
+  await recipient.ready;
+  assert.equal(recipient.csv(), app.csv());
+  assert.match(recipient.csv(), /Hinfahrt,Ohne Platz,Cem Test/);
+});
+
+test("an incoming shared link cannot bind unmigrated local data to its custom fields", async () => {
+  const original = { "carpool-moves:a": { removeHin: "excluded" } };
+  const shared = browser("event=a&hinCol=alternative&movesHin=rider:l", original);
+  await shared.ready;
+  assert.equal(shared.storage.has("carpool-legacy-context:a"), false);
+  const local = shared.open("event=a");
+  await local.ready;
+  assert.doesNotMatch(local.csv().split("\n\n")[0], /Dora Test/);
+});
+
+test("an incoming link identical to local state stays independent when edited", async () => {
+  const saved = { movesHin: "rider:l", carOrderHin: "parent,leader" };
+  let app = browser("event=a&movesHin=rider:l&carOrderHin=parent,leader", { [contextKey("a")]: saved });
+  await app.ready;
+  app = app.reload();
+  await app.ready;
+  app.exclude("excluded");
+  assert.doesNotMatch(app.csv().split("\n\n")[0], /Dora Test/);
+  assert.deepEqual(JSON.parse(app.storage.get(contextKey("a"))), saved);
+});
+
+test("an explicitly shared empty plan stays empty in a profile with saved changes", async () => {
+  const local = { removeHin: "excluded", movesHin: "rider:l", carOrderHin: "parent,leader" };
+  const shared = browser("event=a&plan=1", { [contextKey("a")]: local });
+  await shared.ready;
+  const outbound = shared.csv().split("\n\n")[0];
+  assert.match(outbound, /Dora Test/);
+  assert.doesNotMatch(outbound, /Ohne Platz,Cem Test/);
+  assert.deepEqual(JSON.parse(shared.storage.get(contextKey("a"))), local);
 });
