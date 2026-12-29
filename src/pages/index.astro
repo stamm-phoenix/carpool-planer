@@ -144,13 +144,13 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       direction: "Hinfahrt",
       mapping: { ...DEF },
       plans: {},
-      activeMoves: {},
       moveWarnings: {},
     };
 
     let loadVersion = 0;
     let loadedContext = "";
     const legacyContexts = new Map();
+    let linkedView = false;
     const $ = (id) => document.getElementById(id);
     const e = {
       error: $("error"),
@@ -204,6 +204,7 @@ import BaseLayout from "../layouts/BaseLayout.astro";
     ) => `carpool:${eventId || "default"}:${mapping.hinfahrtColumn}:${mapping.rueckfahrtColumn}`;
 
     function clearPlannerParams() {
+      linkedView = false;
       const next = url();
       for (const parameter of PLANNER_STATE_PARAMS) next.searchParams.delete(parameter);
       history.replaceState({}, "", next);
@@ -225,11 +226,27 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       }
     }
 
+    function legacyContext() {
+      const storageKey = `carpool-legacy-context:${s.event}`;
+      const saved = readStorage(storageKey).context;
+      return saved ?? legacyContexts.get(s.event) ?? storeKey(s.event, DEF);
+    }
+
+    function bindLegacyContext() {
+      const old = readStorage(`carpool-moves:${s.event}`);
+      if (!Object.keys(old).length) return;
+      const storageKey = `carpool-legacy-context:${s.event}`;
+      if (readStorage(storageKey).context) return;
+      const context = legacyContext();
+      try {
+        localStorage.setItem(storageKey, JSON.stringify({ context }));
+      } catch {
+        // The binding still applies for this page session.
+      }
+    }
+
     function legacyStorage() {
-      // Old records have no field IDs. Use the bookmarked mapping on entry
-      // and the default fields when navigating to another event.
-      const context = legacyContexts.get(s.event) ?? storeKey(s.event, DEF);
-      if (storeKey() !== context) return {};
+      if (storeKey() !== legacyContext()) return {};
       return readStorage(`carpool-moves:${s.event || "default"}`);
     }
 
@@ -242,33 +259,32 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       const moves = dirKey("moves", direction);
       const order = dirKey("carOrder", direction);
       const params = url().searchParams;
-      if (params.has(moves)) return [params.get(moves), params.get(order) ?? ""];
+      if (params.has(moves)) return { moves: params.get(moves), order: params.get(order), linked: true };
       const saved = readStorage(storeKey());
-      if (typeof saved[moves] === "string") return [saved[moves], saved[order] ?? ""];
-      return [legacyStorage()[moves] ?? "", ""];
+      if (typeof saved[moves] === "string") return { moves: saved[moves], order: saved[order] };
+      return { moves: legacyStorage()[moves] ?? "" };
     }
 
-    function keepLinkedState() {
-      const params = url().searchParams;
-      const linked = Object.fromEntries(PLANNER_STATE_PARAMS
-        .filter((parameter) => params.has(parameter))
-        .map((parameter) => [parameter, params.get(parameter)]));
-      if (!Object.keys(linked).length) return;
-      for (const direction of ["Hinfahrt", "Rückfahrt"]) {
-        const order = dirKey("carOrder", direction);
-        if (dirKey("moves", direction) in linked && !(order in linked)) linked[order] = "";
-      }
-      writeStorage({ ...readStorage(storeKey()), ...linked });
+    function pinLegacyOrder(direction, linked) {
+      const forced = dirKey("force", direction);
+      const removed = dirKey("remove", direction);
+      const local = { ...legacyStorage(), ...readStorage(storeKey()) };
+      const stored = (parameter) => linked ? read(parameter) : local[parameter];
+      const order = keyList(legacyCarKeys(s.people, direction, new Set(keys(stored(forced))), new Set(keys(stored(removed))))) || ",";
+      const orderParam = dirKey("carOrder", direction);
+      if (linked) setParam(orderParam, order);
+      else writeStorage({ ...readStorage(storeKey()), [dirKey("moves", direction)]: local[dirKey("moves", direction)], [orderParam]: order });
+      return order;
     }
 
     function writeState(changes) {
       const next = url();
       for (const [parameter, value] of Object.entries(changes)) {
-        if (value) next.searchParams.set(parameter, value);
+        if (value || linkedView) next.searchParams.set(parameter, value);
         else next.searchParams.delete(parameter);
       }
       history.replaceState({}, "", next);
-      writeStorage({ ...readStorage(storeKey()), ...changes });
+      if (!linkedView) writeStorage({ ...readStorage(storeKey()), ...changes });
     }
 
     function write(parameter, value) {
@@ -285,8 +301,10 @@ import BaseLayout from "../layouts/BaseLayout.astro";
 
     function keepOtherMoves(direction, personKey) {
       const prefix = `${encodeURIComponent(personKey)}:`;
-      const moves = s.activeMoves[direction].split(",").filter((entry) => entry && !entry.startsWith(prefix));
-      saveMoves(direction, moves.join(","), carOrder(s.plans[direction]));
+      const saved = readMoves(direction);
+      const entries = saved.moves.split(",");
+      const moves = entries.filter((entry) => !entry.startsWith(prefix));
+      if (moves.length !== entries.length) saveMoves(direction, moves.join(","), saved.order ?? "");
     }
 
     const keys = (value) => (value || "")
@@ -345,18 +363,18 @@ import BaseLayout from "../layouts/BaseLayout.astro";
         const forced = new Set(keys(read(dirKey("force", direction))));
         const removed = new Set(keys(read(dirKey("remove", direction))));
         const base = computePlan(s.people, direction, forced, removed, keys(read(dirKey("disable", direction))));
-        const [savedMoves, savedOrder] = readMoves(direction);
-        let moves = savedMoves;
-        if (savedMoves && !savedOrder) {
-          const oldOrder = legacyCarKeys(s.people, direction, forced, removed);
-          moves = remapLegacyMoves(savedMoves, oldOrder, base);
-        } else if (savedOrder !== carOrder(base)) {
-          moves = "";
-        }
+        const saved = readMoves(direction);
+        const order = saved.order || (saved.moves ? pinLegacyOrder(direction, saved.linked) : "");
+        const moves = remapLegacyMoves(saved.moves, keys(order), base);
         const resolved = parseMovesFromUrl(moves, base);
-        s.activeMoves[direction] = moves;
-        s.moveWarnings[direction] = savedMoves.split(",").filter(Boolean).length > resolved.length;
-        s.plans[direction] = applyManualMoves(base, resolved);
+        const plan = applyManualMoves(base, resolved);
+        const missed = resolved.some((move) => {
+          const passengers = move.toCarIndex === -1
+            ? plan.unassignedPassengers : plan.cars[move.toCarIndex].passengers;
+          return !passengers.some((person) => key(person) === move.participantKey);
+        });
+        s.moveWarnings[direction] = missed || saved.moves.split(",").filter(Boolean).length > resolved.length;
+        s.plans[direction] = plan;
       }
     }
 
@@ -594,12 +612,19 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       e.moveOptions.querySelectorAll("[data-target]").forEach((button) => {
         button.onclick = () => {
           const encoded = encodeURIComponent(personKey);
-          const moves = s.activeMoves[s.direction]
-            .split(",")
+          const saved = readMoves(s.direction);
+          const order = keys(saved.order || carOrder(plan));
+          const moves = saved.moves.split(",")
             .filter(Boolean)
             .filter((move) => !move.startsWith(`${encoded}:`));
-          moves.push(`${encoded}:${Number(button.dataset.target) === -1 ? "l" : button.dataset.target}`);
-          saveMoves(s.direction, moves.join(","), carOrder(plan));
+          const target = Number(button.dataset.target);
+          if (target === -1) moves.push(`${encoded}:l`);
+          else {
+            const anchor = key(plan.cars[target].anchor);
+            if (!order.includes(anchor)) order.push(anchor);
+            moves.push(`${encoded}:${order.indexOf(anchor)}`);
+          }
+          saveMoves(s.direction, moves.join(","), keyList(order));
           e.move.close();
           renderPlan();
         };
@@ -637,7 +662,7 @@ import BaseLayout from "../layouts/BaseLayout.astro";
         s.columns = columnsResponse.columns || [];
         s.people = normalize(peopleResponse.participants);
         loadedContext = context;
-        keepLinkedState();
+        bindLegacyContext();
         if (e.move.open) e.move.close();
         renderHeader();
         renderSettings();
@@ -720,6 +745,10 @@ import BaseLayout from "../layouts/BaseLayout.astro";
         s.mapping.hinfahrtColumn = param("hinCol", DEF.hinfahrtColumn);
         s.mapping.rueckfahrtColumn = param("rueckCol", DEF.rueckfahrtColumn);
         legacyContexts.set(s.event, storeKey());
+        const params = url().searchParams;
+        const saved = readStorage(storeKey());
+        linkedView = PLANNER_STATE_PARAMS.some((parameter) =>
+          params.has(parameter) && params.get(parameter) !== saved[parameter]);
         renderSettings();
         e.sync.disabled = false;
         await load();

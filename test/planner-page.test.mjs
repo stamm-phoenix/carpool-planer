@@ -22,7 +22,7 @@ const people = [
   ["excluded", "Dora", "Wölflinge", 0],
 ].map(([id, Vorname, Gruppen, seats]) => ({ id, Vorname, Gruppen, Nachname: "Test", Hinfahrt: seats, Rückfahrt: seats }));
 
-function browser(query, entries = {}) {
+function browser(query, entries = {}, initialPeople = people) {
   const elements = new Map();
   const storage = new Map(Object.entries(entries).map(([key, value]) => [key, JSON.stringify(value)]));
   const location = new URL(`https://test.invalid/?${query}`);
@@ -30,11 +30,17 @@ function browser(query, entries = {}) {
   let respond = (params) => ({
     events: [{ id: "a", name: "Nord" }, { id: "b", name: "Süd" }],
     columns: [{ id: hin }, { id: rueck }, { id: "alternative" }],
-    participants: params.get("event") === "b" ? people.slice(0, 3) : people,
+    participants: params.get("event") === "b" ? initialPeople.slice(0, 3) : initialPeople,
   }[params.get("action")]);
   const element = (id) => {
     if (!elements.has(id)) elements.set(id, {
-      classList: { add() {}, remove() {}, toggle() {} },
+      classList: {
+        hidden: false,
+        add() { this.hidden = true; },
+        remove() { this.hidden = false; },
+        toggle(_name, hidden) { this.hidden = hidden; },
+      },
+      showModal() {}, close() {},
       querySelectorAll: () => [], replaceChildren() { this.innerHTML = ""; },
     });
     return elements.get(id);
@@ -61,6 +67,15 @@ function browser(query, entries = {}) {
   const ready = vm.runInContext(pageScript, globalsContext);
   return {
     ready, element, location, storage, requests,
+    reload(persons = initialPeople) {
+      return browser(location.search, Object.fromEntries([...storage].map(([key, value]) => [key, JSON.parse(value)])), persons);
+    },
+    exclude(personKey) {
+      const button = {};
+      element("move-options").querySelectorAll = (selector) => selector === "[data-exclude-person]" ? [button] : [];
+      vm.runInContext(`openMove(${JSON.stringify(personKey)}, 0)`, globalsContext);
+      button.onclick();
+    },
     csv: () => vm.runInContext("csv()", globalsContext),
     setResponse(fn) {
       const previous = respond;
@@ -155,5 +170,59 @@ test("an unavailable legacy target retains the saved instruction without using a
   const outbound = app.csv().split("\n\n")[0];
   assert.doesNotMatch(outbound, /Eltern von Ada Test/);
   assert.equal(app.location.searchParams.get("movesHin"), "rider:2");
-  assert.equal(JSON.parse(app.storage.get(contextKey("a"))).movesHin, "rider:2");
+  assert.equal(app.storage.has(contextKey("a")), false);
+  assert.equal(app.element("move-warning").classList.hidden, false);
+});
+
+test("opening and reloading a shared plan leaves the local plan intact", async () => {
+  const local = { movesHin: "rider:l", carOrderHin: "parent,leader" };
+  let app = browser("event=a&movesHin=excluded:l&carOrderHin=parent,leader", { [contextKey("a")]: local });
+  await app.ready;
+  app = app.reload();
+  await app.ready;
+  assert.match(app.csv(), /Hinfahrt,Ohne Platz,Dora Test/);
+  assert.deepEqual(JSON.parse(app.storage.get(contextKey("a"))), local);
+});
+
+test("a legacy link keeps its original target across capacity changes, syncing and reload", async () => {
+  let app = browser("event=a&forceHin=other,leader&removeHin=excluded&movesHin=rider:1");
+  await app.ready;
+  assert.match(app.csv(), /Hinfahrt,Mitfahrend,Cem Test,Wölflinge,Eltern von Bea Test/);
+  const updated = people.map((person) => person.id === "other" ? { ...person, Hinfahrt: 4 } : person);
+  app.setResponse((params, previous) => params.get("action") === "participants" ? updated : previous(params));
+  await app.element("sync").onclick();
+  assert.match(app.csv(), /Hinfahrt,Mitfahrend,Cem Test,Wölflinge,Eltern von Bea Test/);
+  app = app.reload(updated);
+  await app.ready;
+  assert.match(app.csv(), /Hinfahrt,Mitfahrend,Cem Test,Wölflinge,Eltern von Bea Test/);
+});
+
+test("excluding someone else retains a temporarily unavailable target across reload", async () => {
+  const local = { movesHin: "rider:0", carOrderHin: "other,parent,leader" };
+  let app = browser("event=a&movesHin=rider:0&carOrderHin=other,parent,leader", { [contextKey("a")]: local });
+  await app.ready;
+  app.exclude("excluded");
+  assert.equal(app.location.searchParams.get("movesHin"), "rider:0");
+  assert.equal(JSON.parse(app.storage.get(contextKey("a"))).movesHin, "rider:0");
+  app = app.reload();
+  await app.ready;
+  assert.equal(app.element("move-warning").classList.hidden, false);
+  const updated = people.map((person) => person.id === "other" ? { ...person, Hinfahrt: 4 } : person);
+  app.setResponse((params, previous) => params.get("action") === "participants" ? updated : previous(params));
+  await app.element("sync").onclick();
+  assert.equal(app.element("move-warning").classList.hidden, true);
+  assert.match(app.csv(), /Hinfahrt,Mitfahrend,Cem Test,Wölflinge,Eltern von Bea Test/);
+});
+
+test("legacy exclusions stay bound to the first field mapping after reload", async () => {
+  let app = browser("event=a&hinCol=alternative", { "carpool-moves:a": { removeHin: "excluded" } });
+  await app.ready;
+  app.element("hin-col").value = hin;
+  await app.element("hin-col").onchange();
+  app = app.reload();
+  await app.ready;
+  assert.match(app.csv().split("\n\n")[0], /Dora Test/);
+  app.element("hin-col").value = "alternative";
+  await app.element("hin-col").onchange();
+  assert.doesNotMatch(app.csv().split("\n\n")[0], /Dora Test/);
 });
