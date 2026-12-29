@@ -159,6 +159,40 @@ function sortCandidates(a: CarCandidate, b: CarCandidate): number {
   return fullName(a.participant).localeCompare(fullName(b.participant), "de");
 }
 
+/** Resolves the old planner's positional targets using its original driver ordering. */
+export function legacyCarKeys(
+  participants: Participant[],
+  direction: Direction,
+  forced: ReadonlySet<string>,
+  excluded: ReadonlySet<string>,
+): string[] {
+  const active = participants.filter((person) => !excluded.has(participantKey(person)));
+  const offers = active.filter((person) => person[direction] > 0).sort((a, b) =>
+    b[direction] - a[direction] || getPriorityTier(a.Gruppen) - getPriorityTier(b.Gruppen),
+  );
+  const selected = offers.filter((person) => forced.has(participantKey(person)));
+  let seats = selected.reduce((total, person) => total + person[direction], 0);
+  for (const offer of offers) {
+    if (seats >= active.length) break;
+    if (forced.has(participantKey(offer))) continue;
+    selected.push(offer);
+    seats += offer[direction];
+  }
+  return selected.map(participantKey);
+}
+
+/** Maps an older move to the same car in the new plan, if that car is selected. */
+export function remapLegacyMoves(moves: string, oldOrder: string[], plan: PlanResult): string {
+  const currentOrder = plan.cars.map((car) => participantKey(car.anchor));
+  return moves.split(",").flatMap((entry) => {
+    const [person, target] = entry.split(":");
+    if (target === "l") return [entry];
+    if (!person || !/^\d+$/.test(target ?? "")) return [];
+    const index = currentOrder.indexOf(oldOrder[Number(target)]);
+    return index < 0 ? [] : [`${person}:${index}`];
+  }).join(",");
+}
+
 /** Returns whether a passenger is the child that must remain in its parent car. */
 function isLockedPassenger(car: CarAssignment, participant: Participant): boolean {
   return car.kind === "parent" && participantKey(car.anchor) === participantKey(participant);

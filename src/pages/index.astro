@@ -35,6 +35,7 @@ import BaseLayout from "../layouts/BaseLayout.astro";
         <button data-direction="Rückfahrt">Rückfahrt</button>
       </div>
       <div id="summary" class="summary"></div>
+      <p id="move-warning" class="hidden" role="status">Einige gespeicherte Zuordnungen passen nicht zum aktuellen Plan.</p>
 
       <div class="section-head">
         <div>
@@ -90,6 +91,7 @@ import BaseLayout from "../layouts/BaseLayout.astro";
         <button id="sync" class="primary" disabled>Synchronisieren</button>
       </div>
       <div id="disabled-cars" class="disabled-cars hidden"></div>
+      <div id="excluded-people" class="disabled-cars hidden"></div>
     </details>
   </main>
 
@@ -110,9 +112,11 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       carLabel,
       computePlan,
       isLeiter,
+      legacyCarKeys,
       parseMovesFromUrl,
       participantKey,
       planToCsv,
+      remapLegacyMoves,
     } from "../lib/planner";
 
     const DEF = {
@@ -126,6 +130,8 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       "disableRueck",
       "forceHin",
       "forceRueck",
+      "removeHin",
+      "removeRueck",
       "carOrderHin",
       "carOrderRueck",
     ];
@@ -138,10 +144,13 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       direction: "Hinfahrt",
       mapping: { ...DEF },
       plans: {},
+      activeMoves: {},
+      moveWarnings: {},
     };
 
     let loadVersion = 0;
     let loadedContext = "";
+    const legacyContexts = new Map();
     const $ = (id) => document.getElementById(id);
     const e = {
       error: $("error"),
@@ -150,6 +159,7 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       liveDot: $("live-dot"),
       liveText: $("live-text"),
       summary: $("summary"),
+      moveWarning: $("move-warning"),
       cars: $("cars"),
       unassigned: $("unassigned"),
       unassignedCount: $("unassigned-count"),
@@ -164,6 +174,7 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       copy: $("copy"),
       download: $("download"),
       disabledCars: $("disabled-cars"),
+      excludedPeople: $("excluded-people"),
       move: $("move"),
       moveTitle: $("move-title"),
       moveOptions: $("move-options"),
@@ -192,39 +203,90 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       mapping = s.mapping,
     ) => `carpool:${eventId || "default"}:${mapping.hinfahrtColumn}:${mapping.rueckfahrtColumn}`;
 
-    function clearPlannerState(...storageKeys) {
+    function clearPlannerParams() {
       const next = url();
       for (const parameter of PLANNER_STATE_PARAMS) next.searchParams.delete(parameter);
       history.replaceState({}, "", next);
+    }
 
+    function readStorage(storageKey) {
       try {
-        for (const storageKey of new Set(storageKeys.filter(Boolean))) {
-          localStorage.removeItem(storageKey);
-        }
+        return JSON.parse(localStorage.getItem(storageKey) || "{}") ?? {};
       } catch {
-        // Storage can be unavailable in restricted browser contexts.
+        return {};
       }
     }
 
-    function read(parameter) {
-      const fromUrl = param(parameter);
-      if (fromUrl) return fromUrl;
+    function writeStorage(state) {
       try {
-        return JSON.parse(localStorage.getItem(storeKey()) || "{}")[parameter] || "";
-      } catch {
-        return "";
-      }
-    }
-
-    function write(parameter, value) {
-      setParam(parameter, value);
-      try {
-        const storage = JSON.parse(localStorage.getItem(storeKey()) || "{}");
-        storage[parameter] = value;
-        localStorage.setItem(storeKey(), JSON.stringify(storage));
+        localStorage.setItem(storeKey(), JSON.stringify(state));
       } catch {
         // URL state still works if localStorage is unavailable.
       }
+    }
+
+    function legacyStorage() {
+      // Old records have no field IDs. Use the bookmarked mapping on entry
+      // and the default fields when navigating to another event.
+      const context = legacyContexts.get(s.event) ?? storeKey(s.event, DEF);
+      if (storeKey() !== context) return {};
+      return readStorage(`carpool-moves:${s.event || "default"}`);
+    }
+
+    function read(parameter) {
+      return url().searchParams.get(parameter) ??
+        readStorage(storeKey())[parameter] ?? legacyStorage()[parameter] ?? "";
+    }
+
+    function readMoves(direction) {
+      const moves = dirKey("moves", direction);
+      const order = dirKey("carOrder", direction);
+      const params = url().searchParams;
+      if (params.has(moves)) return [params.get(moves), params.get(order) ?? ""];
+      const saved = readStorage(storeKey());
+      if (typeof saved[moves] === "string") return [saved[moves], saved[order] ?? ""];
+      return [legacyStorage()[moves] ?? "", ""];
+    }
+
+    function keepLinkedState() {
+      const params = url().searchParams;
+      const linked = Object.fromEntries(PLANNER_STATE_PARAMS
+        .filter((parameter) => params.has(parameter))
+        .map((parameter) => [parameter, params.get(parameter)]));
+      if (!Object.keys(linked).length) return;
+      for (const direction of ["Hinfahrt", "Rückfahrt"]) {
+        const order = dirKey("carOrder", direction);
+        if (dirKey("moves", direction) in linked && !(order in linked)) linked[order] = "";
+      }
+      writeStorage({ ...readStorage(storeKey()), ...linked });
+    }
+
+    function writeState(changes) {
+      const next = url();
+      for (const [parameter, value] of Object.entries(changes)) {
+        if (value) next.searchParams.set(parameter, value);
+        else next.searchParams.delete(parameter);
+      }
+      history.replaceState({}, "", next);
+      writeStorage({ ...readStorage(storeKey()), ...changes });
+    }
+
+    function write(parameter, value) {
+      writeState({ [parameter]: value });
+    }
+
+    function saveMoves(direction, moves, order) {
+      writeState({ [dirKey("moves", direction)]: moves, [dirKey("carOrder", direction)]: order });
+    }
+
+    function resetMoves(direction = s.direction) {
+      saveMoves(direction, "", "");
+    }
+
+    function keepOtherMoves(direction, personKey) {
+      const prefix = `${encodeURIComponent(personKey)}:`;
+      const moves = s.activeMoves[direction].split(",").filter((entry) => entry && !entry.startsWith(prefix));
+      saveMoves(direction, moves.join(","), carOrder(s.plans[direction]));
     }
 
     const keys = (value) => (value || "")
@@ -280,28 +342,21 @@ import BaseLayout from "../layouts/BaseLayout.astro";
 
     function plans() {
       for (const direction of ["Hinfahrt", "Rückfahrt"]) {
-        const base = computePlan(
-          s.people,
-          direction,
-          keys(read(dirKey("force", direction))),
-          [],
-          keys(read(dirKey("disable", direction))),
-        );
-        const movesParameter = dirKey("moves", direction);
-        const orderParameter = dirKey("carOrder", direction);
-        let savedMoves = read(movesParameter);
-        const currentOrder = carOrder(base);
-
-        if (savedMoves && read(orderParameter) !== currentOrder) {
-          write(movesParameter, "");
-          write(orderParameter, "");
-          savedMoves = "";
+        const forced = new Set(keys(read(dirKey("force", direction))));
+        const removed = new Set(keys(read(dirKey("remove", direction))));
+        const base = computePlan(s.people, direction, forced, removed, keys(read(dirKey("disable", direction))));
+        const [savedMoves, savedOrder] = readMoves(direction);
+        let moves = savedMoves;
+        if (savedMoves && !savedOrder) {
+          const oldOrder = legacyCarKeys(s.people, direction, forced, removed);
+          moves = remapLegacyMoves(savedMoves, oldOrder, base);
+        } else if (savedOrder !== carOrder(base)) {
+          moves = "";
         }
-
-        s.plans[direction] = applyManualMoves(
-          base,
-          parseMovesFromUrl(savedMoves, base),
-        );
+        const resolved = parseMovesFromUrl(moves, base);
+        s.activeMoves[direction] = moves;
+        s.moveWarnings[direction] = savedMoves.split(",").filter(Boolean).length > resolved.length;
+        s.plans[direction] = applyManualMoves(base, resolved);
       }
     }
 
@@ -340,8 +395,36 @@ import BaseLayout from "../layouts/BaseLayout.astro";
           const disabledKey = decodeURIComponent(button.dataset.enableKey);
           const disableParameter = dirKey("disable", direction);
           write(disableParameter, keyList(keys(read(disableParameter)).filter((item) => item !== disabledKey)));
-          write(dirKey("moves", direction), "");
-          write(dirKey("carOrder", direction), "");
+          resetMoves(direction);
+          renderPlan();
+        };
+      });
+    }
+
+    function renderExcludedPeople() {
+      const rows = [];
+      for (const direction of ["Hinfahrt", "Rückfahrt"]) {
+        for (const personKey of keys(read(dirKey("remove", direction)))) {
+          const person = s.people.find((candidate) => key(candidate) === personKey);
+          if (!person) continue;
+          rows.push(`
+            <button type="button" data-include-direction="${direction}" data-include-key="${encodeURIComponent(personKey)}">
+              <span><b>${esc(name(person))}</b><small>${direction}</small></span>
+              <em>Wieder einplanen</em>
+            </button>`);
+        }
+      }
+      e.excludedPeople.classList.toggle("hidden", !rows.length);
+      e.excludedPeople.innerHTML = rows.length
+        ? `<h3>Ausgeschlossene Teilnehmende</h3><div>${rows.join("")}</div>`
+        : "";
+      e.excludedPeople.querySelectorAll("[data-include-key]").forEach((button) => {
+        button.onclick = () => {
+          const direction = button.dataset.includeDirection;
+          const personKey = decodeURIComponent(button.dataset.includeKey);
+          const parameter = dirKey("remove", direction);
+          keepOtherMoves(direction, personKey);
+          write(parameter, keyList(keys(read(parameter)).filter((item) => item !== personKey)));
           renderPlan();
         };
       });
@@ -357,15 +440,19 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       e.download.disabled = !hasPlan;
       e.unassignedWrap.classList.toggle("hidden", !hasPlan);
       if (!hasPlan) {
+        e.moveWarning.classList.add("hidden");
         e.summary.replaceChildren();
         e.cars.replaceChildren();
         e.unassigned.replaceChildren();
         e.disabledCars.replaceChildren();
         e.disabledCars.classList.add("hidden");
+        e.excludedPeople.replaceChildren();
+        e.excludedPeople.classList.add("hidden");
         return;
       }
 
       plans();
+      e.moveWarning.classList.toggle("hidden", !s.moveWarnings[s.direction]);
       const plan = s.plans[s.direction];
       const used = plan.cars.reduce((count, car) => count + car.passengers.length, 0);
       const free = Math.max(0, plan.seatsAvailable - used);
@@ -410,6 +497,7 @@ import BaseLayout from "../layouts/BaseLayout.astro";
 
       bindPlanActions();
       renderDisabledCars();
+      renderExcludedPeople();
     }
 
     function renderPeople() {
@@ -447,10 +535,12 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       });
       document.querySelectorAll(".disable").forEach((button) => {
         button.onclick = () => {
+          const personKey = decodeURIComponent(button.dataset.key);
           const parameter = dirKey("disable");
-          write(parameter, keyList([...keys(read(parameter)), decodeURIComponent(button.dataset.key)]));
-          write(dirKey("moves"), "");
-          write(dirKey("carOrder"), "");
+          const forced = dirKey("force");
+          write(parameter, keyList([...keys(read(parameter)), personKey]));
+          write(forced, keyList(keys(read(forced)).filter((item) => item !== personKey)));
+          resetMoves();
           renderPlan();
         };
       });
@@ -472,18 +562,44 @@ import BaseLayout from "../layouts/BaseLayout.astro";
         options.push(`<button type="button" data-target="-1"><span><b>Ohne Zuordnung</b><small>aus aktuellem Auto nehmen</small></span><em>Auswählen</em></button>`);
       }
 
-      e.moveOptions.innerHTML = options.join("") || "<p>Kein anderes Auto hat einen freien Platz.</p>";
+      const canAddCar = person[s.direction] > 0 && !plan.cars.some((car) => key(car.anchor) === personKey);
+      if (canAddCar) {
+        options.push(`<button type="button" data-add-car><span><b>Zusätzliches Auto einplanen</b><small>${person[s.direction]} Kinderplätze</small></span></button>`);
+      }
+      const hasMove = options.length > 0;
+      options.push(`<button type="button" data-exclude-person><span><b>Für diese Fahrt ausschließen</b><small>Nimmt an dieser Fahrt nicht teil</small></span></button>`);
+      e.moveOptions.innerHTML = `${hasMove ? "" : "<p>Kein anderes Auto hat einen freien Platz.</p>"}${options.join("")}`;
+      e.moveOptions.querySelectorAll("[data-add-car]").forEach((button) => {
+        button.onclick = () => {
+          const forced = dirKey("force");
+          const disabled = dirKey("disable");
+          write(forced, keyList([...keys(read(forced)), personKey]));
+          write(disabled, keyList(keys(read(disabled)).filter((item) => item !== personKey)));
+          resetMoves();
+          e.move.close();
+          renderPlan();
+        };
+      });
+      e.moveOptions.querySelectorAll("[data-exclude-person]").forEach((button) => {
+        button.onclick = () => {
+          const removed = dirKey("remove");
+          const forced = dirKey("force");
+          keepOtherMoves(s.direction, personKey);
+          write(removed, keyList([...keys(read(removed)), personKey]));
+          write(forced, keyList(keys(read(forced)).filter((item) => item !== personKey)));
+          e.move.close();
+          renderPlan();
+        };
+      });
       e.moveOptions.querySelectorAll("[data-target]").forEach((button) => {
         button.onclick = () => {
-          const movesParameter = dirKey("moves");
           const encoded = encodeURIComponent(personKey);
-          const moves = read(movesParameter)
+          const moves = s.activeMoves[s.direction]
             .split(",")
             .filter(Boolean)
             .filter((move) => !move.startsWith(`${encoded}:`));
           moves.push(`${encoded}:${Number(button.dataset.target) === -1 ? "l" : button.dataset.target}`);
-          write(movesParameter, moves.join(","));
-          write(dirKey("carOrder"), carOrder(plan));
+          saveMoves(s.direction, moves.join(","), carOrder(plan));
           e.move.close();
           renderPlan();
         };
@@ -521,6 +637,7 @@ import BaseLayout from "../layouts/BaseLayout.astro";
         s.columns = columnsResponse.columns || [];
         s.people = normalize(peopleResponse.participants);
         loadedContext = context;
+        keepLinkedState();
         if (e.move.open) e.move.close();
         renderHeader();
         renderSettings();
@@ -561,23 +678,21 @@ import BaseLayout from "../layouts/BaseLayout.astro";
     e.q.oninput = renderPeople;
     e.sync.onclick = load;
     e.event.onchange = async () => {
-      const previousStoreKey = storeKey();
       s.event = e.event.value;
       s.columns = [];
       renderSettings();
       s.name = s.events.find((event) => event.id === s.event)?.name || "";
       setParam("event", s.event);
-      clearPlannerState(previousStoreKey, storeKey());
+      clearPlannerParams();
       await load();
     };
 
     const colChange = async () => {
-      const previousStoreKey = storeKey();
       s.mapping.hinfahrtColumn = e.hin.value;
       s.mapping.rueckfahrtColumn = e.rueck.value;
       setParam("hinCol", e.hin.value);
       setParam("rueckCol", e.rueck.value);
-      clearPlannerState(previousStoreKey, storeKey());
+      clearPlannerParams();
       await load();
     };
     e.hin.onchange = colChange;
@@ -599,10 +714,12 @@ import BaseLayout from "../layouts/BaseLayout.astro";
         s.events = response.events || [];
         const found = s.events.find((event) => event.id === param("event")) || s.events[0];
         if (!found) throw new Error("Keine Campflow-Events verfügbar");
+        if (param("event") && param("event") !== found.id) clearPlannerParams();
         s.event = found.id;
         s.name = found.name;
         s.mapping.hinfahrtColumn = param("hinCol", DEF.hinfahrtColumn);
         s.mapping.rueckfahrtColumn = param("rueckCol", DEF.rueckfahrtColumn);
+        legacyContexts.set(s.event, storeKey());
         renderSettings();
         e.sync.disabled = false;
         await load();

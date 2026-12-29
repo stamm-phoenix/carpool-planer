@@ -1,0 +1,159 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import vm from "node:vm";
+import ts from "typescript";
+
+const pageScript = readFileSync(new URL("../src/pages/index.astro", import.meta.url), "utf8")
+  .split("<script>")[1].split("</script>")[0]
+  .replace(/import\s+\{([^}]+)\}\s+from "\.\.\/lib\/planner";/, "const {$1} = planner;");
+const planner = {};
+const plannerSource = readFileSync(new URL("../src/lib/planner.ts", import.meta.url), "utf8");
+vm.runInNewContext(ts.transpile(plannerSource, { module: ts.ModuleKind.CommonJS }), { exports: planner });
+
+const hin = "col_K0HMI9HMkVblaqpBqFBu";
+const rueck = "col_tSMUO3gitt0dXFMOhWGq";
+const contextKey = (event, outbound = hin) => `carpool:${event}:${outbound}:${rueck}`;
+const people = [
+  ["parent", "Ada", "Wölflinge", 3],
+  ["leader", "Gerd", "Leitende", 2],
+  ["other", "Bea", "Wölflinge", 2],
+  ["rider", "Cem", "Wölflinge", 0],
+  ["excluded", "Dora", "Wölflinge", 0],
+].map(([id, Vorname, Gruppen, seats]) => ({ id, Vorname, Gruppen, Nachname: "Test", Hinfahrt: seats, Rückfahrt: seats }));
+
+function browser(query, entries = {}) {
+  const elements = new Map();
+  const storage = new Map(Object.entries(entries).map(([key, value]) => [key, JSON.stringify(value)]));
+  const location = new URL(`https://test.invalid/?${query}`);
+  const requests = [];
+  let respond = (params) => ({
+    events: [{ id: "a", name: "Nord" }, { id: "b", name: "Süd" }],
+    columns: [{ id: hin }, { id: rueck }, { id: "alternative" }],
+    participants: params.get("event") === "b" ? people.slice(0, 3) : people,
+  }[params.get("action")]);
+  const element = (id) => {
+    if (!elements.has(id)) elements.set(id, {
+      classList: { add() {}, remove() {}, toggle() {} },
+      querySelectorAll: () => [], replaceChildren() { this.innerHTML = ""; },
+    });
+    return elements.get(id);
+  };
+  const globals = {
+    planner, URL, URLSearchParams, location,
+    history: { replaceState: (_state, _title, url) => { location.href = url.href; } },
+    localStorage: {
+      getItem: (key) => storage.get(key) ?? null,
+      setItem: (key, value) => storage.set(key, value),
+      removeItem: (key) => storage.delete(key),
+    },
+    document: { getElementById: element, querySelectorAll: () => [] },
+    fetch: async (target) => {
+      const params = new URL(target, location).searchParams;
+      requests.push(params);
+      const data = await respond(params);
+      return data === null
+        ? { ok: false, status: 503, json: async () => ({ error: "Test-Ausfall" }) }
+        : { ok: true, json: async () => ({ [params.get("action")]: data }) };
+    },
+  };
+  const globalsContext = vm.createContext(globals);
+  const ready = vm.runInContext(pageScript, globalsContext);
+  return {
+    ready, element, location, storage, requests,
+    csv: () => vm.runInContext("csv()", globalsContext),
+    setResponse(fn) {
+      const previous = respond;
+      respond = (params) => fn(params, previous);
+    },
+  };
+}
+
+test("legacy local exclusions, forced cars and unassigned moves restore per direction", async () => {
+  const app = browser("event=a", {
+    "carpool-moves:a": { removeHin: "excluded", forceHin: "other", movesHin: "rider:l" },
+  });
+  await app.ready;
+  const [outbound, inbound] = app.csv().split("\n\n");
+  assert.doesNotMatch(outbound, /Dora Test/);
+  assert.match(outbound, /Eigenes Kind,Bea Test/);
+  assert.match(outbound, /Ohne Platz,Cem Test/);
+  assert.match(inbound, /Dora Test/);
+});
+
+test("legacy bookmarked car indices map to the old car identity", async () => {
+  const app = browser("event=a&forceHin=other,leader&removeHin=excluded&movesHin=rider:1");
+  await app.ready;
+  assert.match(app.csv(), /Hinfahrt,Mitfahrend,Cem Test,Wölflinge,Eltern von Bea Test/);
+});
+
+test("failed event and column changes leave both plans intact and CSV locked", async () => {
+  const a = { movesHin: "rider:l", carOrderHin: "parent,leader" };
+  const b = { disableHin: "leader" };
+  const alt = { removeHin: "excluded" };
+  const app = browser("event=a", { [contextKey("a")]: a, [contextKey("b")]: b, [contextKey("a", "alternative")]: alt });
+  await app.ready;
+  let fail = true;
+  app.setResponse((params, previous) => params.get("action") === "participants" && fail ? null : previous(params));
+  app.element("event").value = "b";
+  await app.element("event").onchange();
+  assert.equal(app.element("download").disabled, true);
+  assert.deepEqual(JSON.parse(app.storage.get(contextKey("a"))), a);
+  assert.deepEqual(JSON.parse(app.storage.get(contextKey("b"))), b);
+
+  fail = false;
+  app.element("event").value = "a";
+  await app.element("event").onchange();
+  assert.match(app.csv(), /Hinfahrt,Ohne Platz,Cem Test/);
+  fail = true;
+  app.element("hin-col").value = "alternative";
+  await app.element("hin-col").onchange();
+  assert.equal(app.element("copy").disabled, true);
+  assert.deepEqual(JSON.parse(app.storage.get(contextKey("a"))), a);
+  assert.deepEqual(JSON.parse(app.storage.get(contextKey("a", "alternative"))), alt);
+  fail = false;
+  await app.element("sync").onclick();
+  assert.equal(app.element("download").disabled, false);
+  assert.doesNotMatch(app.csv().split("\n\n")[0], /Dora Test/);
+});
+
+test("a legacy plan opened with custom fields does not reappear after changing that mapping", async () => {
+  const app = browser("event=a&hinCol=alternative", {
+    "carpool-moves:a": { removeHin: "excluded" },
+  });
+  await app.ready;
+  assert.doesNotMatch(app.csv().split("\n\n")[0], /Dora Test/);
+  app.element("hin-col").value = hin;
+  await app.element("hin-col").onchange();
+  assert.match(app.csv().split("\n\n")[0], /Dora Test/);
+  assert.deepEqual(JSON.parse(app.storage.get("carpool-moves:a")), { removeHin: "excluded" });
+});
+
+test("a late response cannot replace the restored plan or unlock CSV for a failed switch", async () => {
+  const app = browser("event=a", { [contextKey("b")]: { removeHin: "leader" } });
+  await app.ready;
+  let finishOld;
+  app.setResponse((params, previous) => {
+    if (params.get("action") !== "participants") return previous(params);
+    if (params.get("event") === "b") return new Promise((resolve) => { finishOld = resolve; });
+    return null;
+  });
+  app.element("event").value = "b";
+  const old = app.element("event").onchange();
+  app.element("event").value = "a";
+  await app.element("event").onchange();
+  finishOld(people);
+  await old;
+  assert.equal(app.element("copy").disabled, true);
+  assert.equal(app.element("download").disabled, true);
+  assert.deepEqual(JSON.parse(app.storage.get(contextKey("b"))), { removeHin: "leader" });
+});
+
+test("an unavailable legacy target retains the saved instruction without using a different car", async () => {
+  const app = browser("event=a&forceHin=other,leader&movesHin=rider:2");
+  await app.ready;
+  const outbound = app.csv().split("\n\n")[0];
+  assert.doesNotMatch(outbound, /Eltern von Ada Test/);
+  assert.equal(app.location.searchParams.get("movesHin"), "rider:2");
+  assert.equal(JSON.parse(app.storage.get(contextKey("a"))).movesHin, "rider:2");
+});
