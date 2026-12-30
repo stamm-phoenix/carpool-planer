@@ -53,6 +53,7 @@ function browser(query, entries = {}, initialPeople = people, historyState = nul
   const storage = entries instanceof Map ? entries : new Map(Object.entries(entries).map(([key, value]) => [key, JSON.stringify(value)]));
   const location = new URL(`https://test.invalid/?${query}`);
   const requests = [];
+  const exports = [];
   let afterRead;
   const listeners = new Map();
   let respond = (params) => ({
@@ -79,7 +80,13 @@ function browser(query, entries = {}, initialPeople = people, historyState = nul
     return elements.get(id);
   };
   const globals = {
-    planner, URL, URLSearchParams, location, navigator: { locks },
+    planner, URL: class extends URL {
+      static createObjectURL(blob) { exports.push(blob.text()); return "blob:test"; }
+      static revokeObjectURL() {}
+    }, URLSearchParams, Blob, location, navigator: {
+      locks,
+      clipboard: { writeText: async (csv) => { exports.push(csv); } },
+    },
     addEventListener: (event, handler) => listeners.set(event, handler),
     history: { get state() { return historyState; }, replaceState: (state, _title, url) => { historyState = state; location.href = url.href; } },
     localStorage: {
@@ -91,7 +98,7 @@ function browser(query, entries = {}, initialPeople = people, historyState = nul
       setItem: (key, value) => { if (failWrites) throw new Error("Quota exceeded"); storage.set(key, value); },
       removeItem: (key) => storage.delete(key),
     },
-    document: { getElementById: element, querySelectorAll: () => [] },
+    document: { getElementById: element, querySelectorAll: () => [], createElement: () => ({ click() {} }) },
     fetch: async (target) => {
       const params = new URL(target, location).searchParams;
       requests.push(params);
@@ -104,7 +111,7 @@ function browser(query, entries = {}, initialPeople = people, historyState = nul
   const globalsContext = vm.createContext(globals);
   const ready = vm.runInContext(pageScript, globalsContext);
   return {
-    ready, element, location, storage, requests,
+    ready, element, location, storage, requests, exports,
     allowWrites() { failWrites = false; },
     afterStorageRead(callback) { afterRead = callback; },
     reload(persons = initialPeople) {
@@ -136,6 +143,7 @@ test("legacy local exclusions, forced cars and unassigned moves restore per dire
     "carpool-moves:a": { removeHin: "excluded", forceHin: "other", movesHin: "rider:l" },
   });
   await app.ready;
+  await new Promise(setImmediate);
   const [outbound, inbound] = app.csv().split("\n\n");
   assert.doesNotMatch(outbound, /Dora Test/);
   assert.match(outbound, /Eigenes Kind,Bea Test/);
@@ -184,6 +192,7 @@ test("a legacy plan opened with custom fields does not reappear after changing t
     "carpool-moves:a": { removeHin: "excluded" },
   });
   await app.ready;
+  await new Promise(setImmediate);
   assert.doesNotMatch(app.csv().split("\n\n")[0], /Dora Test/);
   app.element("hin-col").value = hin;
   await app.element("hin-col").onchange();
@@ -303,6 +312,7 @@ test("an incoming shared link cannot bind unmigrated local data to its custom fi
   assert.equal(shared.storage.has("carpool-legacy-context:a"), false);
   const local = shared.open("event=a");
   await local.ready;
+  await new Promise(setImmediate);
   assert.doesNotMatch(local.csv().split("\n\n")[0], /Dora Test/);
 });
 
@@ -770,4 +780,24 @@ test("an older shared link with implicit default fields survives incomplete infe
   assert.match(outbound, /Bea Test/);
   assert.equal(app.storage.has("carpool-legacy-context:a"), false);
   assert.equal(app.requests.find((p) => p.get("action") === "participants").get("rueckCol"), rueck);
+});
+
+test("copy and download export the displayed plan after another tab saves an exclusion", async () => {
+  const local = browser("event=a");
+  await local.ready;
+  const other = local.tab("event=a");
+  await other.ready;
+  const displayedCsv = local.csv();
+  assert.match(local.element("cars").innerHTML, /Dora Test/);
+  other.exclude("excluded");
+  assert.doesNotMatch(other.csv().split("\n\n")[0], /Dora Test/);
+
+  await local.element("copy").onclick();
+  local.element("download").onclick();
+  assert.deepEqual(await Promise.all(local.exports), [displayedCsv, displayedCsv]);
+  assert.match(local.element("cars").innerHTML, /Dora Test/);
+  assert.equal(JSON.parse(local.storage.get(contextKey("a"))).removeHin, "excluded");
+
+  await local.element("sync").onclick();
+  assert.doesNotMatch(local.csv().split("\n\n")[0], /Dora Test/);
 });
