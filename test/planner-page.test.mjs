@@ -664,3 +664,51 @@ test("a failed legacy lock keeps the plan blocked and offers a working sync retr
   assert.equal(app.element("download").disabled, false);
   assert.doesNotMatch(app.csv().split("\n\n")[0], /Dora Test/);
 });
+
+test("a legacy plan binds to the first validated custom fields after an event switch", async () => {
+  const peopleInBothEvents = [...people];
+  const app = browser("event=a", { "carpool-moves:b": { removeHin: "excluded" } });
+  app.setResponse((params, previous) => {
+    if (params.get("event") !== "b") return previous(params);
+    if (params.get("action") === "columns") return [{ id: "b-hin" }, { id: "b-rueck" }];
+    return peopleInBothEvents;
+  });
+  await app.ready;
+  app.element("event").value = "b";
+  await app.element("event").onchange();
+  app.element("hin-col").value = "b-hin";
+  await app.element("hin-col").onchange();
+  assert.equal(app.element("download").disabled, true);
+  app.element("rueck-col").value = "b-rueck";
+  await app.element("rueck-col").onchange();
+  await new Promise(setImmediate);
+  assert.deepEqual(JSON.parse(app.storage.get("carpool-legacy-context:b")), {
+    context: "carpool:b:b-hin:b-rueck",
+  });
+  assert.equal(app.element("download").disabled, false);
+  assert.match(app.element("excluded-people").innerHTML, /Dora Test/);
+  const checkCsv = () => {
+    const [outbound, inbound] = app.csv().split("\n\n");
+    assert.doesNotMatch(outbound, /Dora Test/);
+    assert.match(inbound, /Dora Test/);
+  };
+  checkCsv();
+  await app.element("sync").onclick();
+  checkCsv();
+});
+
+test("direct start uses valid custom fields and sync retains an existing binding", async () => {
+  const hint = "carpool-legacy-context:a";
+  const custom = contextKey("a", "alternative");
+  const app = browser("event=a&hinCol=alternative", { "carpool-moves:a": { removeHin: "excluded" } });
+  await app.ready;
+  await new Promise(setImmediate);
+  assert.deepEqual(JSON.parse(app.storage.get(hint)), { context: custom });
+  assert.doesNotMatch(app.csv().split("\n\n")[0], /Dora Test/);
+
+  const other = app.tab("event=a");
+  await other.ready;
+  await other.element("sync").onclick();
+  assert.deepEqual(JSON.parse(other.storage.get(hint)), { context: custom });
+  assert.match(other.csv().split("\n\n")[0], /Dora Test/);
+});

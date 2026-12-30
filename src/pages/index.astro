@@ -155,7 +155,6 @@ import BaseLayout from "../layouts/BaseLayout.astro";
 
     let loadVersion = 0;
     let loadedContext = "";
-    const legacyContexts = new Map(history.state?.carpoolLegacyContexts ?? []);
     let linkedView = false;
     let mappingFromOtherEvent = false;
     const $ = (id) => document.getElementById(id);
@@ -210,17 +209,15 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       history.replaceState(history.state, "", next);
     }
 
-    const storeKey = (
-      eventId = s.event,
-      mapping = s.mapping,
-    ) => `carpool:${eventId || "default"}:${mapping.hinfahrtColumn}:${mapping.rueckfahrtColumn}`;
+    const storeKey = () =>
+      `carpool:${s.event || "default"}:${s.mapping.hinfahrtColumn}:${s.mapping.rueckfahrtColumn}`;
 
     function clearPlannerParams() {
       linkedView = false;
       const next = url();
       for (const parameter of PLANNER_STATE_PARAMS) next.searchParams.delete(parameter);
       next.searchParams.delete("plan");
-      history.replaceState({ carpoolDrafts: [...unsavedPlans], carpoolLegacyContexts: [...legacyContexts] }, "", next);
+      history.replaceState({ carpoolDrafts: [...unsavedPlans] }, "", next);
     }
 
     function storageSnapshot(storageKey) {
@@ -310,9 +307,7 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       }
       if (legacyBindingStatus.get(event) === "pending") return;
       legacyBindingStatus.set(event, "pending");
-      const context = legacyContexts.get(event) ?? storeKey(event, DEF);
-      legacyContexts.set(event, context);
-      history.replaceState({ ...history.state, carpoolLegacyContexts: [...legacyContexts] }, "", url());
+      const context = storeKey();
       const generation = pageGeneration;
       void withStorageLock(storageKey, () => {
         const saved = storageSnapshot(storageKey);
@@ -395,7 +390,6 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       history.replaceState({
         carpoolLocalContext: storeKey(),
         carpoolDrafts: [...unsavedPlans],
-        carpoolLegacyContexts: [...legacyContexts],
       }, "", next);
     }
 
@@ -931,7 +925,6 @@ import BaseLayout from "../layouts/BaseLayout.astro";
         linkedView = (params.get("plan") === "1" || PLANNER_STATE_PARAMS.some((parameter) => params.has(parameter))) &&
           history.state?.carpoolLocalContext !== storeKey();
         if (!linkedView) {
-          if (!mappingFromOtherEvent && !legacyContexts.has(s.event)) legacyContexts.set(s.event, storeKey());
           if (history.state?.carpoolLocalContext === storeKey() && history.state.carpoolUnsaved) {
             const plan = Object.fromEntries(PLANNER_STATE_PARAMS
               .map((parameter) => [parameter, params.get(parameter) ?? ""]));
