@@ -755,3 +755,19 @@ test("a configured shared link loads despite incomplete inference without bindin
   assert.match(app.csv().split("\n\n")[0], /Dora Test/);
   assert.equal(app.storage.has("carpool-legacy-context:a"), false);
 });
+
+test("an older shared link with implicit default fields survives incomplete inference", async () => {
+  const app = browser("event=a&removeHin=excluded&movesHin=rider:1", {
+    "carpool-moves:a": { removeHin: "other" },
+  });
+  app.setResponse((params, previous) => params.get("action") === "columns"
+    ? Object.assign([{ id: hin }], { inferred: true }) : previous(params));
+  await app.ready;
+  assert.equal(app.element("download").disabled, false);
+  assert.equal(app.location.searchParams.get("movesHin"), "rider:1");
+  const outbound = app.csv().split("\n\n")[0];
+  assert.doesNotMatch(outbound, /Dora Test/);
+  assert.match(outbound, /Bea Test/);
+  assert.equal(app.storage.has("carpool-legacy-context:a"), false);
+  assert.equal(app.requests.find((p) => p.get("action") === "participants").get("rueckCol"), rueck);
+});

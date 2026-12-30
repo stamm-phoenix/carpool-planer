@@ -781,14 +781,17 @@ import BaseLayout from "../layouts/BaseLayout.astro";
         const fieldsObserved = offered.has(hinfahrtColumn) && offered.has(rueckfahrtColumn);
         const allowConfiguredFallback = columnsResponse.columnsInferred &&
           !mappingFromOtherEvent && !needsLegacyBinding(s.event);
-        const configured = [[hinfahrtColumn, "hinCol"], [rueckfahrtColumn, "rueckCol"]];
-        const accepted = configured.every(([id, parameter]) =>
-          id && (offered.has(id) || (allowConfiguredFallback && param(parameter) === id)));
-        if (allowConfiguredFallback) {
-          s.columns = [...s.columns, ...configured
-            .filter(([id, parameter]) => id && !offered.has(id) && param(parameter) === id)
-            .map(([id]) => ({ id, name: id }))];
-        }
+        const params = url().searchParams;
+        const legacyLink = linkedView && !params.has("plan");
+        const fallbackFields = allowConfiguredFallback
+          ? [[hinfahrtColumn, "hinCol"], [rueckfahrtColumn, "rueckCol"]]
+            .filter(([id, parameter]) => id && !offered.has(id) &&
+              (params.get(parameter) === id || (legacyLink && !params.has(parameter))))
+            .map(([id]) => ({ id, name: id }))
+          : [];
+        const accepted = [hinfahrtColumn, rueckfahrtColumn].every((id) =>
+          id && (offered.has(id) || fallbackFields.some((field) => field.id === id)));
+        s.columns = [...s.columns, ...fallbackFields];
         renderSettings();
 
         if (!accepted) {
