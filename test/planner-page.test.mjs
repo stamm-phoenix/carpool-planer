@@ -801,3 +801,41 @@ test("copy and download export the displayed plan after another tab saves an exc
   await local.element("sync").onclick();
   assert.doesNotMatch(local.csv().split("\n\n")[0], /Dora Test/);
 });
+
+test("legacy moves recover after sync when one direction initially has no car data", async () => {
+  for (const [direction, suffix, otherSuffix, observedField] of [
+    ["Hinfahrt", "Hin", "Rueck", rueck],
+    ["Rückfahrt", "Rueck", "Hin", hin],
+  ]) {
+    const query = new URLSearchParams({
+      event: "a",
+      ["force" + suffix]: "other,leader",
+      ["remove" + suffix]: "excluded",
+      ["moves" + suffix]: "rider:1",
+      ["moves" + otherSuffix]: "rider:l",
+      ["carOrder" + otherSuffix]: "parent,leader",
+    });
+    let incomplete = true;
+    const app = browser(query);
+    app.setResponse((params, previous) => {
+      if (!incomplete) return previous(params);
+      if (params.get("action") === "columns") return Object.assign([{ id: observedField }], { inferred: true });
+      if (params.get("action") === "participants") return people.map((person) => ({ ...person, [direction]: 0 }));
+      return previous(params);
+    });
+    await app.ready;
+    assert.equal(app.location.searchParams.has("carOrder" + suffix), false);
+    incomplete = false;
+    await app.element("sync").onclick();
+    assert.match(app.csv(), new RegExp(`${direction},Mitfahrend,Cem Test,Wölflinge,Eltern von Bea Test`));
+    assert.equal(app.location.searchParams.get("carOrder" + suffix), "leader,other");
+    assert.equal(app.location.searchParams.get("carOrder" + otherSuffix), "parent,leader");
+  }
+});
+
+test("links with the old empty car-order marker can restore a real target", async () => {
+  const app = browser("event=a&forceHin=other,leader&removeHin=excluded&movesHin=rider:1&carOrderHin=%2C");
+  await app.ready;
+  assert.equal(app.location.searchParams.get("carOrderHin"), "leader,other");
+  assert.match(app.csv(), /Hinfahrt,Mitfahrend,Cem Test,Wölflinge,Eltern von Bea Test/);
+});
