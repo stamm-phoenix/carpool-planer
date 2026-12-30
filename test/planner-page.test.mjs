@@ -586,3 +586,30 @@ test("unavailable locks keep a tab draft and leave shared storage unchanged", as
     assert.doesNotMatch(app.csv().split("\n\n")[0], /Dora Test|Cem Test/);
   }
 });
+
+test("only the tab whose field mapping wins the event binding imports legacy moves", async () => {
+  const locks = browserLocks();
+  const bindingKey = "carpool-legacy-context:a";
+  const winnerKey = contextKey("a", "alternative");
+  const otherKey = contextKey("a");
+  let release;
+  const gate = locks.request(bindingKey, () => new Promise((resolve) => { release = resolve; }));
+  const winner = browser("event=a&hinCol=alternative", {
+    "carpool-moves:a": { movesHin: "rider:l" },
+  }, people, null, false, locks);
+  await winner.ready;
+  const other = winner.tab("event=a");
+  await other.ready;
+  assert.equal(winner.storage.has(winnerKey), false);
+  assert.equal(winner.storage.has(otherKey), false);
+  release();
+  await gate;
+  await locks.request(bindingKey, () => {});
+  await locks.request(winnerKey, () => {});
+  await locks.request(otherKey, () => {});
+  assert.deepEqual(JSON.parse(winner.storage.get(bindingKey)), { context: winnerKey });
+  assert.equal(JSON.parse(winner.storage.get(winnerKey)).movesHin, "rider:l");
+  assert.equal(other.storage.has(otherKey), false);
+  assert.match(winner.element("unassigned").innerHTML, /Cem Test/);
+  assert.doesNotMatch(other.element("unassigned").innerHTML, /Cem Test/);
+});

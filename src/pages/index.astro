@@ -291,31 +291,35 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       }
     }
 
-    function legacyContext() {
-      const storageKey = `carpool-legacy-context:${s.event}`;
-      const saved = readStorage(storageKey).context;
-      return saved ?? legacyContexts.get(s.event) ?? storeKey(s.event, DEF);
-    }
-
     function bindLegacyContext() {
       if (linkedView) return;
-      const old = readStorage(`carpool-moves:${s.event}`);
+      const event = s.event;
+      const old = readStorage(`carpool-moves:${event}`);
       if (!Object.keys(old).length) return;
-      const storageKey = `carpool-legacy-context:${s.event}`;
+      const storageKey = `carpool-legacy-context:${event}`;
       if (readStorage(storageKey).context) return;
-      const context = legacyContext();
-      legacyContexts.set(s.event, context);
+      const context = legacyContexts.get(event) ?? storeKey(event, DEF);
+      legacyContexts.set(event, context);
       history.replaceState({ ...history.state, carpoolLegacyContexts: [...legacyContexts] }, "", url());
       void withStorageLock(storageKey, () => {
         const saved = storageSnapshot(storageKey);
-        if (saved.base !== null && !saved.plan.context) {
-          localStorage.setItem(storageKey, JSON.stringify({ context }));
+        if (saved.base === null) return;
+        const confirmed = saved.plan.context ?? context;
+        if (!saved.plan.context) {
+          localStorage.setItem(storageKey, JSON.stringify({ context: confirmed }));
+        }
+        if (!linkedView && storeKey() === confirmed && loadedContext === confirmed) {
+          if (e.move.open) e.move.close();
+          renderPlan();
+          if (history.state?.carpoolLocalContext === confirmed) publishLocalPlan();
         }
       });
     }
 
     function legacyStorage() {
-      if (storeKey() !== legacyContext()) return {};
+      // Only a binding committed under the event lock can select an import target.
+      const confirmed = readStorage(`carpool-legacy-context:${s.event}`).context;
+      if (storeKey() !== confirmed) return {};
       return readStorage(`carpool-moves:${s.event || "default"}`);
     }
 
