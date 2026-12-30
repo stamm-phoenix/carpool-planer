@@ -712,3 +712,46 @@ test("direct start uses valid custom fields and sync retains an existing binding
   assert.deepEqual(JSON.parse(other.storage.get(hint)), { context: custom });
   assert.match(other.csv().split("\n\n")[0], /Dora Test/);
 });
+
+test("inferred lists cannot validate missing implicit defaults or bind the legacy plan", async () => {
+  for (const ids of [[], [hin], ["b-hin", "b-rueck"]]) {
+    const app = browser("event=b", { "carpool-moves:b": { removeHin: "excluded" } });
+    let offered = ids;
+    app.setResponse((params, previous) => params.get("action") === "columns"
+      ? Object.assign(offered.map((id) => ({ id })), { inferred: true })
+      : params.get("action") === "participants" ? people : previous(params));
+    await app.ready;
+    assert.equal(app.element("download").disabled, true, ids.join(","));
+    assert.equal(app.storage.has("carpool-legacy-context:b"), false);
+    assert.equal(app.requests.filter((p) => p.get("action") === "participants").length, 0);
+    offered = ["b-hin", "b-rueck"];
+    await app.element("sync").onclick();
+    app.element("hin-col").value = "b-hin";
+    await app.element("hin-col").onchange();
+    assert.equal(app.element("download").disabled, true);
+    app.element("rueck-col").value = "b-rueck";
+    await app.element("rueck-col").onchange();
+    await new Promise(setImmediate);
+    assert.equal(app.element("download").disabled, false);
+    assert.equal(JSON.parse(app.storage.get("carpool-legacy-context:b")).context, "carpool:b:b-hin:b-rueck");
+    assert.match(app.element("excluded-people").innerHTML, /Dora Test/);
+    const [outbound, inbound] = app.csv().split("\n\n");
+    assert.doesNotMatch(outbound, /Dora Test/);
+    assert.match(inbound, /Dora Test/);
+    offered = [];
+    await app.element("sync").onclick();
+    assert.equal(app.element("download").disabled, false);
+    assert.doesNotMatch(app.csv().split("\n\n")[0], /Dora Test/);
+  }
+});
+
+test("a configured shared link loads despite incomplete inference without binding a local legacy plan", async () => {
+  const local = { "carpool-moves:a": { removeHin: "excluded" } };
+  const app = browser("event=a&hinCol=col_custom_hin&rueckCol=col_custom_rueck&plan=1", local);
+  app.setResponse((params, previous) => params.get("action") === "columns"
+    ? Object.assign([], { inferred: true }) : previous(params));
+  await app.ready;
+  assert.equal(app.element("download").disabled, false);
+  assert.match(app.csv().split("\n\n")[0], /Dora Test/);
+  assert.equal(app.storage.has("carpool-legacy-context:a"), false);
+});

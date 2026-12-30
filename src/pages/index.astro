@@ -296,15 +296,20 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       return loadedContext === storeKey() && (linkedView || !legacyBindingStatus.has(s.event));
     }
 
-    function bindLegacyContext() {
-      if (linkedView) return;
+    function needsLegacyBinding(event) {
+      return !linkedView &&
+        !readStorage(`carpool-legacy-context:${event}`).context &&
+        Object.keys(readStorage(`carpool-moves:${event}`)).length > 0;
+    }
+
+    function bindLegacyContext(fieldsObserved) {
       const event = s.event;
-      const old = readStorage(`carpool-moves:${event}`);
-      const storageKey = `carpool-legacy-context:${event}`;
-      if (!Object.keys(old).length || readStorage(storageKey).context) {
+      if (!needsLegacyBinding(event)) {
         legacyBindingStatus.delete(event);
         return;
       }
+      if (!fieldsObserved) return;
+      const storageKey = `carpool-legacy-context:${event}`;
       if (legacyBindingStatus.get(event) === "pending") return;
       legacyBindingStatus.set(event, "pending");
       const context = storeKey();
@@ -772,20 +777,21 @@ import BaseLayout from "../layouts/BaseLayout.astro";
         if (version !== loadVersion) return false;
         s.columns = columnsResponse.columns || [];
         const { hinfahrtColumn, rueckfahrtColumn } = s.mapping;
-        if (columnsResponse.columnsInferred && !mappingFromOtherEvent) {
-          const known = new Set(s.columns.map((column) => column.id));
-          const configured = [
-            [hinfahrtColumn, hinfahrtColumn === DEF.hinfahrtColumn ? "Hinfahrt" : hinfahrtColumn],
-            [rueckfahrtColumn, rueckfahrtColumn === DEF.rueckfahrtColumn ? "Rückfahrt" : rueckfahrtColumn],
-          ];
+        const offered = new Set(s.columns.map((column) => column.id));
+        const fieldsObserved = offered.has(hinfahrtColumn) && offered.has(rueckfahrtColumn);
+        const allowConfiguredFallback = columnsResponse.columnsInferred &&
+          !mappingFromOtherEvent && !needsLegacyBinding(s.event);
+        const configured = [[hinfahrtColumn, "hinCol"], [rueckfahrtColumn, "rueckCol"]];
+        const accepted = configured.every(([id, parameter]) =>
+          id && (offered.has(id) || (allowConfiguredFallback && param(parameter) === id)));
+        if (allowConfiguredFallback) {
           s.columns = [...s.columns, ...configured
-            .filter(([id]) => id && !known.has(id))
-            .map(([id, name]) => ({ id, name }))];
+            .filter(([id, parameter]) => id && !offered.has(id) && param(parameter) === id)
+            .map(([id]) => ({ id, name: id }))];
         }
         renderSettings();
 
-        const offered = new Set(s.columns.map((column) => column.id));
-        if (![hinfahrtColumn, rueckfahrtColumn].every((id) => id && offered.has(id))) {
+        if (!accepted) {
           loadedContext = "";
           s.people = [];
           s.plans = {};
@@ -805,10 +811,10 @@ import BaseLayout from "../layouts/BaseLayout.astro";
         });
         if (version !== loadVersion) return false;
         s.people = normalize(peopleResponse.participants);
-        if (mappingFromOtherEvent) writeFieldParams();
+        if (mappingFromOtherEvent || fieldsObserved) writeFieldParams();
         mappingFromOtherEvent = false;
         loadedContext = context;
-        bindLegacyContext();
+        bindLegacyContext(fieldsObserved);
         if (e.move.open) e.move.close();
         renderHeader();
         renderSettings();
@@ -862,6 +868,7 @@ import BaseLayout from "../layouts/BaseLayout.astro";
 
     function writeFieldParams(hinfahrt = s.mapping.hinfahrtColumn, rueckfahrt = s.mapping.rueckfahrtColumn) {
       const next = url();
+      next.searchParams.set("event", s.event);
       next.searchParams.set("hinCol", hinfahrt);
       next.searchParams.set("rueckCol", rueckfahrt);
       history.replaceState(history.state, "", next);
@@ -872,7 +879,6 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       s.name = event.name;
       mappingFromOtherEvent = true;
       s.columns = [];
-      setParam("event", s.event);
       writeFieldParams("", "");
       clearPlannerParams();
     }
