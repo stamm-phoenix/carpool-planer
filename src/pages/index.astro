@@ -39,6 +39,7 @@ import BaseLayout from "../layouts/BaseLayout.astro";
         <p id="storage-warning" role="status"></p>
         <button id="discard-draft" type="button" class="link-btn">Entwurf verwerfen und gespeicherten Plan laden</button>
       </div>
+      <p id="legacy-status" class="hidden" role="status"></p>
       <p id="move-warning" class="hidden" role="status">Einige gespeicherte Zuordnungen passen nicht zum aktuellen Plan.</p>
 
       <div class="section-head">
@@ -166,6 +167,7 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       liveText: $("live-text"),
       summary: $("summary"),
       moveWarning: $("move-warning"),
+      legacyStatus: $("legacy-status"),
       storageWarning: $("storage-warning"),
       storageNotice: $("storage-notice"),
       discardDraft: $("discard-draft"),
@@ -291,28 +293,38 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       }
     }
 
+    const legacyBindingStatus = new Map();
+
+    function canUsePlan() {
+      return loadedContext === storeKey() && (linkedView || !legacyBindingStatus.has(s.event));
+    }
+
     function bindLegacyContext() {
       if (linkedView) return;
       const event = s.event;
       const old = readStorage(`carpool-moves:${event}`);
-      if (!Object.keys(old).length) return;
       const storageKey = `carpool-legacy-context:${event}`;
-      if (readStorage(storageKey).context) return;
+      if (!Object.keys(old).length || readStorage(storageKey).context) {
+        legacyBindingStatus.delete(event);
+        return;
+      }
+      if (legacyBindingStatus.get(event) === "pending") return;
+      legacyBindingStatus.set(event, "pending");
       const context = legacyContexts.get(event) ?? storeKey(event, DEF);
       legacyContexts.set(event, context);
       history.replaceState({ ...history.state, carpoolLegacyContexts: [...legacyContexts] }, "", url());
+      const generation = pageGeneration;
       void withStorageLock(storageKey, () => {
         const saved = storageSnapshot(storageKey);
-        if (saved.base === null) return;
-        const confirmed = saved.plan.context ?? context;
-        if (!saved.plan.context) {
-          localStorage.setItem(storageKey, JSON.stringify({ context: confirmed }));
+        if (saved.base !== null && !saved.plan.context) {
+          localStorage.setItem(storageKey, JSON.stringify({ context }));
         }
-        if (!linkedView && storeKey() === confirmed && loadedContext === confirmed) {
-          if (e.move.open) e.move.close();
-          renderPlan();
-          if (history.state?.carpoolLocalContext === confirmed) publishLocalPlan();
-        }
+      }).then(() => {
+        if (readStorage(storageKey).context) legacyBindingStatus.delete(event);
+        else legacyBindingStatus.set(event, "failed");
+        if (generation !== pageGeneration || linkedView || s.event !== event || loadedContext !== storeKey()) return;
+        renderPlan();
+        if (canUsePlan() && history.state?.carpoolLocalContext === storeKey()) publishLocalPlan();
       });
     }
 
@@ -354,6 +366,7 @@ import BaseLayout from "../layouts/BaseLayout.astro";
     }
 
     function writeState(changes, snapshot = planSnapshot()) {
+      if (!canUsePlan()) return;
       const next = url();
       if (linkedView) {
         for (const [parameter, value] of Object.entries(changes)) next.searchParams.set(parameter, value);
@@ -551,7 +564,12 @@ import BaseLayout from "../layouts/BaseLayout.astro";
         button.classList.toggle("active", button.dataset.direction === s.direction);
       });
 
-      const hasPlan = loadedContext === storeKey();
+      const binding = linkedView ? undefined : legacyBindingStatus.get(s.event);
+      e.legacyStatus.classList.toggle("hidden", !binding);
+      e.legacyStatus.textContent = binding === "pending"
+        ? "Gespeicherter Plan wird zugeordnet …"
+        : "Der gespeicherte Plan konnte noch nicht zugeordnet werden. Wähle unter „Event & Campflow“ die Aktion „Synchronisieren“, um es erneut zu versuchen.";
+      const hasPlan = canUsePlan();
       e.reset.disabled = !hasPlan;
       e.copy.disabled = !hasPlan;
       e.download.disabled = !hasPlan;
@@ -665,6 +683,7 @@ import BaseLayout from "../layouts/BaseLayout.astro";
     }
 
     function openMove(personKey, from) {
+      if (!canUsePlan()) return;
       const plan = s.plans[s.direction];
       const person = s.people.find((candidate) => key(candidate) === personKey);
       if (!person) return;
@@ -801,7 +820,7 @@ import BaseLayout from "../layouts/BaseLayout.astro";
         renderSettings();
         renderPeople();
         renderPlan();
-        if (!linkedView && history.state?.carpoolLocalContext === context) publishLocalPlan();
+        if (canUsePlan() && !linkedView && history.state?.carpoolLocalContext === context) publishLocalPlan();
         e.error.classList.add("hidden");
         e.liveDot.className = "ok";
         e.liveText.textContent = `Campflow aktuell · ${s.people.length} Personen`;
@@ -837,7 +856,7 @@ import BaseLayout from "../layouts/BaseLayout.astro";
     e.q.oninput = renderPeople;
     e.sync.onclick = load;
     e.discardDraft.onclick = () => {
-      if (linkedView || !unsavedPlans.delete(storeKey())) return;
+      if (!canUsePlan() || linkedView || !unsavedPlans.delete(storeKey())) return;
       renderPlan();
       publishLocalPlan();
     };
@@ -882,8 +901,11 @@ import BaseLayout from "../layouts/BaseLayout.astro";
     e.hin.onchange = colChange;
     e.rueck.onchange = colChange;
 
-    e.copy.onclick = async () => navigator.clipboard?.writeText(csv());
+    e.copy.onclick = async () => {
+      if (canUsePlan()) await navigator.clipboard?.writeText(csv());
+    };
     e.download.onclick = () => {
+      if (!canUsePlan()) return;
       const blob = new Blob(["\uFEFF" + csv()], { type: "text/csv;charset=utf-8" });
       const anchor = document.createElement("a");
       anchor.href = URL.createObjectURL(blob);

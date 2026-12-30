@@ -121,7 +121,7 @@ function browser(query, entries = {}, initialPeople = people, historyState = nul
       const button = {};
       element("move-options").querySelectorAll = (selector) => selector === "[data-exclude-person]" ? [button] : [];
       vm.runInContext(`openMove(${JSON.stringify(personKey)}, 0)`, globalsContext);
-      button.onclick();
+      button.onclick?.();
     },
     csv: () => vm.runInContext("csv()", globalsContext),
     setResponse(fn) {
@@ -612,4 +612,55 @@ test("only the tab whose field mapping wins the event binding imports legacy mov
   assert.equal(other.storage.has(otherKey), false);
   assert.match(winner.element("unassigned").innerHTML, /Cem Test/);
   assert.doesNotMatch(other.element("unassigned").innerHTML, /Cem Test/);
+});
+
+test("waiting for a legacy binding blocks edits and CSV until exclusions are available", async () => {
+  const locks = browserLocks();
+  const bindingKey = "carpool-legacy-context:a";
+  const key = contextKey("a");
+  let release;
+  const gate = locks.request(bindingKey, () => new Promise((resolve) => { release = resolve; }));
+  const app = browser("event=a", { "carpool-moves:a": { removeHin: "excluded" } }, people, null, false, locks);
+  await app.ready;
+  try {
+    assert.equal(app.element("copy").disabled, true);
+    assert.equal(app.element("download").disabled, true);
+    assert.equal(app.element("reset-moves").disabled, true);
+    app.exclude("rider");
+    app.element("reset-moves").onclick();
+    app.element("download").onclick();
+    assert.equal(app.storage.has(key), false);
+  } finally {
+    release();
+    await gate;
+    await locks.request(bindingKey, () => {});
+  }
+  await new Promise(setImmediate);
+  assert.equal(app.element("copy").disabled, false);
+  app.exclude("rider");
+  await locks.request(key, () => {});
+  assert.equal(JSON.parse(app.storage.get(key)).removeHin, "excluded,rider");
+});
+
+test("a failed legacy lock keeps the plan blocked and offers a working sync retry", async () => {
+  const available = browserLocks();
+  let denied = true;
+  const locks = {
+    request(name, callback) {
+      if (denied && name === "carpool-legacy-context:a") return Promise.reject(new Error("Lock denied"));
+      return available.request(name, callback);
+    },
+  };
+  const app = browser("event=a", { "carpool-moves:a": { removeHin: "excluded" } }, people, null, false, locks);
+  await app.ready;
+  await new Promise(setImmediate);
+  assert.equal(app.element("download").disabled, true);
+  assert.match(app.element("legacy-status").textContent, /Synchronisieren/);
+  assert.equal(app.element("sync").disabled, false);
+  denied = false;
+  await app.element("sync").onclick();
+  await locks.request("carpool-legacy-context:a", () => {});
+  await new Promise(setImmediate);
+  assert.equal(app.element("download").disabled, false);
+  assert.doesNotMatch(app.csv().split("\n\n")[0], /Dora Test/);
 });
