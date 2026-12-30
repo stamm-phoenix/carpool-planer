@@ -149,8 +149,10 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       name: "",
       direction: "Hinfahrt",
       mapping: { ...DEF },
+      observedFields: new Set(),
       plans: {},
       moveWarnings: {},
+      unresolvedOrders: {},
     };
 
     let loadVersion = 0;
@@ -353,16 +355,24 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       return { moves: legacyStorage()[moves] ?? "" };
     }
 
-    function pinLegacyOrder(direction, linked, snapshot) {
-      const forced = dirKey("force", direction);
-      const removed = dirKey("remove", direction);
-      const local = linked ? {} : { ...legacyStorage(), ...snapshot.plan };
-      const stored = (parameter) => linked ? read(parameter) : local[parameter];
-      const order = keyList(legacyCarKeys(s.people, direction, new Set(keys(stored(forced))), new Set(keys(stored(removed)))));
-      if (!order) return "";
+    function positionalTargets(moves) {
+      return moves.split(",").map((move) => move.split(":")[1])
+        .filter((target) => /^\d+$/.test(target ?? "")).map(Number);
+    }
+
+    function pinLegacyOrder(direction, saved, snapshot) {
+      const field = direction === "Hinfahrt" ? s.mapping.hinfahrtColumn : s.mapping.rueckfahrtColumn;
+      if (!s.observedFields.has(field)) return "";
+      const forced = keys(read(dirKey("force", direction), snapshot));
+      const removed = keys(read(dirKey("remove", direction), snapshot));
+      const carKeys = legacyCarKeys(s.people, direction, new Set(forced), new Set(removed));
+      if (!carKeys.length || forced.some((car) => !carKeys.includes(car)) ||
+          positionalTargets(saved.moves).some((index) => index >= carKeys.length)) return "";
+
+      const order = keyList(carKeys);
       const orderParam = dirKey("carOrder", direction);
-      if (linked) setParam(orderParam, order);
-      else writeStorage({ ...snapshot.plan, [dirKey("moves", direction)]: local[dirKey("moves", direction)], [orderParam]: order }, snapshot);
+      if (saved.linked) setParam(orderParam, order);
+      else writeStorage({ ...snapshot.plan, [dirKey("moves", direction)]: saved.moves, [orderParam]: order }, snapshot);
       return order;
     }
 
@@ -470,7 +480,8 @@ import BaseLayout from "../layouts/BaseLayout.astro";
         const base = computePlan(s.people, direction, forced, removed, keys(read(dirKey("disable", direction), snapshot)));
         const saved = readMoves(direction, snapshot);
         const order = keys(saved.order).length ? saved.order
-          : saved.moves ? pinLegacyOrder(direction, saved.linked, snapshot) : "";
+          : saved.moves ? pinLegacyOrder(direction, saved, snapshot) : "";
+        s.unresolvedOrders[direction] = !order && positionalTargets(saved.moves).length > 0;
         const moves = remapLegacyMoves(saved.moves, keys(order), base);
         const resolved = parseMovesFromUrl(moves, base);
         const plan = applyManualMoves(base, resolved);
@@ -690,9 +701,10 @@ import BaseLayout from "../layouts/BaseLayout.astro";
       if (!person) return;
       e.moveTitle.textContent = name(person);
       const options = [];
+      const unresolvedOrder = s.unresolvedOrders[s.direction];
 
       plan.cars.forEach((car, index) => {
-        if (index !== from && car.passengers.length < car.childCapacity) {
+        if (!unresolvedOrder && index !== from && car.passengers.length < car.childCapacity) {
           options.push(`<button type="button" data-target="${index}"><span><b>${esc(carLabel(car))}</b><small>${car.childCapacity - car.passengers.length} frei</small></span><em>Auswählen</em></button>`);
         }
       });
@@ -740,13 +752,16 @@ import BaseLayout from "../layouts/BaseLayout.astro";
           const encoded = encodeURIComponent(personKey);
           const snapshot = planSnapshot();
           const saved = readMoves(s.direction, snapshot);
-          const order = keys(saved.order || carOrder(plan));
+          const order = keys(saved.order);
+          const unresolved = !order.length && positionalTargets(saved.moves).length > 0;
+          if (!order.length && !unresolved) order.push(...keys(carOrder(plan)));
           const moves = saved.moves.split(",")
             .filter(Boolean)
             .filter((move) => !move.startsWith(`${encoded}:`));
           const target = Number(button.dataset.target);
           if (target === -1) moves.push(`${encoded}:l`);
           else {
+            if (unresolved) return;
             const anchor = key(plan.cars[target].anchor);
             if (!order.includes(anchor)) order.push(anchor);
             moves.push(`${encoded}:${order.indexOf(anchor)}`);
@@ -816,6 +831,7 @@ import BaseLayout from "../layouts/BaseLayout.astro";
         });
         if (version !== loadVersion) return false;
         s.people = normalize(peopleResponse.participants);
+        s.observedFields = offered;
         if (mappingFromOtherEvent || fieldsObserved) writeFieldParams();
         mappingFromOtherEvent = false;
         loadedContext = context;

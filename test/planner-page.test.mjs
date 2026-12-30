@@ -802,7 +802,7 @@ test("copy and download export the displayed plan after another tab saves an exc
   assert.doesNotMatch(local.csv().split("\n\n")[0], /Dora Test/);
 });
 
-test("legacy moves recover after sync when one direction initially has no car data", async () => {
+test("legacy moves recover after sync when one direction initially has incomplete car data", async () => {
   for (const [direction, suffix, otherSuffix, observedField] of [
     ["Hinfahrt", "Hin", "Rueck", rueck],
     ["Rückfahrt", "Rueck", "Hin", hin],
@@ -815,21 +815,26 @@ test("legacy moves recover after sync when one direction initially has no car da
       ["moves" + otherSuffix]: "rider:l",
       ["carOrder" + otherSuffix]: "parent,leader",
     });
-    let incomplete = true;
-    const app = browser(query);
-    app.setResponse((params, previous) => {
-      if (!incomplete) return previous(params);
-      if (params.get("action") === "columns") return Object.assign([{ id: observedField }], { inferred: true });
-      if (params.get("action") === "participants") return people.map((person) => ({ ...person, [direction]: 0 }));
-      return previous(params);
-    });
-    await app.ready;
-    assert.equal(app.location.searchParams.has("carOrder" + suffix), false);
-    incomplete = false;
-    await app.element("sync").onclick();
-    assert.match(app.csv(), new RegExp(`${direction},Mitfahrend,Cem Test,Wölflinge,Eltern von Bea Test`));
-    assert.equal(app.location.searchParams.get("carOrder" + suffix), "leader,other");
-    assert.equal(app.location.searchParams.get("carOrder" + otherSuffix), "parent,leader");
+    for (const [missingCars, missingField] of [["all", true], ["leader", true], ["leader", false], ["none", true]]) {
+      let incomplete = true;
+      const app = browser(query);
+      app.setResponse((params, previous) => {
+        if (!incomplete) return previous(params);
+        if (params.get("action") === "columns" && missingField) return Object.assign([{ id: observedField }], { inferred: true });
+        if (params.get("action") === "participants") return people.map((person) =>
+          missingCars === "all" || person.id === missingCars ? { ...person, [direction]: 0 } : person);
+        return previous(params);
+      });
+      await app.ready;
+      assert.equal(app.location.searchParams.has("carOrder" + suffix), false);
+      assert.equal(app.location.searchParams.get("carOrder" + otherSuffix), "parent,leader");
+      if (direction === "Hinfahrt") assert.equal(app.element("move-warning").classList.hidden, false);
+      incomplete = false;
+      await app.element("sync").onclick();
+      assert.match(app.csv(), new RegExp(`${direction},Mitfahrend,Cem Test,Wölflinge,Eltern von Bea Test`));
+      assert.equal(app.location.searchParams.get("carOrder" + suffix), "leader,other");
+      assert.equal(app.location.searchParams.get("carOrder" + otherSuffix), "parent,leader");
+    }
   }
 });
 
